@@ -40,7 +40,8 @@
   },
   "options": {
     "error": {
-      "invalid_date": "Enter a valid start date in YYYY-MM-DD format"
+      "invalid_date": "Enter a valid start date in YYYY-MM-DD format",
+      "invalid_tariff_periods": "Enter a valid JSON array of tariff periods with YYYY-MM-DD dates"
     },
     "step": {
       "init": {
@@ -55,10 +56,13 @@
           "cost_energy_price_standard": "Standard energy + grid price above threshold (EUR/kWh, gross)",
           "cost_discount_threshold_kwh": "Annual discount quota (kWh/calendar year, 0 = flat price)",
           "cost_monthly_base_fee": "Monthly base fee total (EUR/month, gross)",
+          "cost_sommer_snap_discount": "Sommer-SNAP discount Apr-Sep 10:00-16:00 (EUR/kWh, gross)",
           "cost_solar_price": "Community solar energy price (EUR/kWh, gross)",
           "cost_solar_monthly_base_fee": "Community solar monthly base fee (EUR/month, gross)",
           "cost_include_base_fee_in_statistics": "Include pro-rata base fee in Energy Dashboard cost statistic",
-          "cost_start_date": "Cost calculation start date (YYYY-MM-DD)"
+          "cost_start_date": "Cost calculation start date (YYYY-MM-DD)",
+          "cost_solar_start_date": "Solar contract start date (YYYY-MM-DD, optional)",
+          "cost_tariff_periods": "Optional tariff schedule JSON (overrides flat rates per period)"
         }
       }
     }

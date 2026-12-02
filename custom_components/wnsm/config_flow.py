@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date
+import json
 import logging
 from typing import Any, Optional
 
@@ -23,7 +24,10 @@ from .const import (
     CONF_COST_PRICE_STANDARD,
     CONF_COST_SOLAR_MONTHLY_BASE_FEE,
     CONF_COST_SOLAR_PRICE,
+    CONF_COST_SOLAR_START_DATE,
+    CONF_COST_SOMMER_SNAP_DISCOUNT,
     CONF_COST_START_DATE,
+    CONF_COST_TARIFF_PERIODS,
     CONF_COST_TRACKING_ENABLED,
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
     CONF_SCAN_INTERVAL_HOURS,
@@ -36,13 +40,16 @@ from .const import (
     DEFAULT_COST_PRICE_STANDARD,
     DEFAULT_COST_SOLAR_MONTHLY_BASE_FEE,
     DEFAULT_COST_SOLAR_PRICE,
+    DEFAULT_COST_SOLAR_START_DATE,
+    DEFAULT_COST_SOMMER_SNAP_DISCOUNT,
+    DEFAULT_COST_TARIFF_PERIODS,
     DEFAULT_COST_TRACKING_ENABLED,
     DEFAULT_EXPOSE_QUARTER_HOUR_VALUES,
     DEFAULT_SCAN_INTERVAL_HOURS,
     DEFAULT_SMART_POLLING,
     DOMAIN,
 )
-from .costs import default_cost_start_date
+from .costs import default_cost_start_date, parse_tariff_periods
 from .utils import translate_dict
 
 _LOGGER = logging.getLogger(__name__)
@@ -223,17 +230,44 @@ class WNSMOptionsFlow(config_entries.OptionsFlow):
         current = user_input if user_input is not None else self.config_entry.options
 
         if user_input is not None:
+            cleaned = dict(user_input)
             if CONF_COST_START_DATE in user_input:
                 raw_start = str(user_input[CONF_COST_START_DATE]).strip()
                 try:
-                    normalized_start = date.fromisoformat(raw_start).isoformat()
+                    cleaned[CONF_COST_START_DATE] = date.fromisoformat(raw_start).isoformat()
                 except ValueError:
                     errors[CONF_COST_START_DATE] = "invalid_date"
+
+            if CONF_COST_SOLAR_START_DATE in user_input:
+                raw_solar_start = str(user_input.get(CONF_COST_SOLAR_START_DATE) or "").strip()
+                if raw_solar_start:
+                    try:
+                        cleaned[CONF_COST_SOLAR_START_DATE] = date.fromisoformat(
+                            raw_solar_start
+                        ).isoformat()
+                    except ValueError:
+                        errors[CONF_COST_SOLAR_START_DATE] = "invalid_date"
                 else:
-                    cleaned = {**user_input, CONF_COST_START_DATE: normalized_start}
-                    return self.async_create_entry(title="", data=cleaned)
-            else:
-                return self.async_create_entry(title="", data=dict(user_input))
+                    cleaned[CONF_COST_SOLAR_START_DATE] = ""
+
+            if CONF_COST_TARIFF_PERIODS in user_input:
+                raw_periods = user_input.get(CONF_COST_TARIFF_PERIODS)
+                if isinstance(raw_periods, list):
+                    raw_periods_text = json.dumps(raw_periods)
+                else:
+                    raw_periods_text = str(raw_periods or "").strip()
+                if raw_periods_text:
+                    try:
+                        parse_tariff_periods(raw_periods_text, strict=True)
+                    except ValueError:
+                        errors[CONF_COST_TARIFF_PERIODS] = "invalid_tariff_periods"
+                    else:
+                        cleaned[CONF_COST_TARIFF_PERIODS] = raw_periods_text
+                else:
+                    cleaned[CONF_COST_TARIFF_PERIODS] = ""
+
+            if not errors:
+                return self.async_create_entry(title="", data=cleaned)
 
         schema = vol.Schema(
             {
@@ -286,6 +320,15 @@ class WNSMOptionsFlow(config_entries.OptionsFlow):
                     ),
                 ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1000.0)),
                 vol.Required(
+                    CONF_COST_SOMMER_SNAP_DISCOUNT,
+                    default=float(
+                        current.get(
+                            CONF_COST_SOMMER_SNAP_DISCOUNT,
+                            DEFAULT_COST_SOMMER_SNAP_DISCOUNT,
+                        )
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=10.0)),
+                vol.Required(
                     CONF_COST_SOLAR_PRICE,
                     default=float(
                         current.get(CONF_COST_SOLAR_PRICE, DEFAULT_COST_SOLAR_PRICE)
@@ -312,6 +355,20 @@ class WNSMOptionsFlow(config_entries.OptionsFlow):
                 vol.Required(
                     CONF_COST_START_DATE,
                     default=str(current.get(CONF_COST_START_DATE, default_cost_start_date())),
+                ): cv.string,
+                vol.Optional(
+                    CONF_COST_SOLAR_START_DATE,
+                    default=str(
+                        current.get(CONF_COST_SOLAR_START_DATE, DEFAULT_COST_SOLAR_START_DATE)
+                        or ""
+                    ),
+                ): cv.string,
+                vol.Optional(
+                    CONF_COST_TARIFF_PERIODS,
+                    default=str(
+                        current.get(CONF_COST_TARIFF_PERIODS, DEFAULT_COST_TARIFF_PERIODS)
+                        or ""
+                    ),
                 ): cv.string,
             }
         )

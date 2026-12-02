@@ -22,18 +22,23 @@ from wnsm.const import (
     CONF_COST_MONTHLY_BASE_FEE,
     CONF_COST_PRICE_DISCOUNTED,
     CONF_COST_PRICE_STANDARD,
+    CONF_COST_SOLAR_MONTHLY_BASE_FEE,
+    CONF_COST_SOLAR_PRICE,
+    CONF_COST_SOLAR_START_DATE,
+    CONF_COST_SOMMER_SNAP_DISCOUNT,
     CONF_COST_START_DATE,
+    CONF_COST_TARIFF_PERIODS,
     CONF_COST_TRACKING_ENABLED,
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
     CONF_SCAN_INTERVAL_HOURS,
     CONF_SMART_POLLING,
     CONF_ZAEHLPUNKTE,
-    DOMAIN,
 )
 from wnsm.costs import (
     TariffConfig,
     async_sync_cost_statistics,
     calculate_hourly_costs_and_summary,
+    calculate_hourly_costs_breakdown_and_summary,
 )
 from wnsm.diagnostics import async_get_config_entry_diagnostics
 from wnsm.sensor import async_setup_entry as sensor_async_setup_entry
@@ -497,3 +502,251 @@ async def test_cost_sensors_setup_filtering_restore_and_diagnostics_redaction():
     assert zp_main.lower() not in serialized
     assert diag["coordinator"]["cost_tracking_enabled"] is True
     assert diag["meters"]["meter_1"]["cost_summary"]["total_cost_ytd_eur"] == 528.0
+
+
+def test_sommer_snap_window_multi_period_and_independent_solar_start_date():
+    vienna = ZoneInfo("Europe/Vienna")
+    periods = [
+        {
+            "start_date": "2026-02-06",
+            "end_date": "2026-02-28",
+            "label": "Plan A Initial",
+            "discounted_price": 0.21,
+            "standard_price": 0.35,
+            "discount_threshold_kwh": 2000.0,
+            "monthly_base_fee": 14.00,
+            "sommer_snap_discount": 0.0,
+        },
+        {
+            "start_date": "2026-03-01",
+            "end_date": "2026-12-31",
+            "label": "Plan A Regular",
+            "discounted_price": 0.22,
+            "standard_price": 0.36,
+            "discount_threshold_kwh": 2000.0,
+            "monthly_base_fee": 14.00,
+            "sommer_snap_discount": 0.02,
+        },
+        {
+            "start_date": "2027-01-01",
+            "end_date": "2027-02-05",
+            "label": "Plan A 2027",
+            "discounted_price": 0.23,
+            "standard_price": 0.37,
+            "discount_threshold_kwh": 2000.0,
+            "monthly_base_fee": 11.20,
+            "sommer_snap_discount": 0.0,
+        },
+        {
+            "start_date": "2027-02-06",
+            "end_date": None,
+            "label": "Plan B Flat",
+            "discounted_price": 0.25,
+            "standard_price": 0.25,
+            "discount_threshold_kwh": 0.0,
+            "monthly_base_fee": 14.00,
+            "sommer_snap_discount": 0.0,
+        },
+    ]
+    tariff = TariffConfig.from_options(
+        {
+            CONF_COST_TRACKING_ENABLED: True,
+            CONF_COST_START_DATE: "2026-02-06",
+            CONF_COST_SOLAR_START_DATE: "2024-05-01",
+            CONF_COST_SOLAR_PRICE: 0.15,
+            CONF_COST_SOLAR_MONTHLY_BASE_FEE: 5.00,
+            CONF_COST_TARIFF_PERIODS: json.dumps(periods),
+        }
+    )
+
+    # Pre-grid 2026 consumption must NOT count toward 2026 grid discount quota or grid cost.
+    # 2024/2025 solar consumption should backfill solar_hourly_points while grid_hourly_points starts 2026-02-06.
+    usage = {
+        datetime(2024, 6, 15, 10, 0, tzinfo=timezone.utc): Decimal("4.0"),
+        datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc): Decimal("100.0"),  # pre-start_date
+        datetime(2026, 2, 10, 10, 0, tzinfo=timezone.utc): Decimal("10.0"),   # Period 1 (0.21)
+        # Summer CEST (UTC+2): 07:00 UTC=09:00 (no SNAP), 08:00 UTC=10:00 (SNAP), 14:00 UTC=16:00 (no SNAP)
+        datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc): Decimal("5.0"),     # 09:00 CEST -> 0.22
+        datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc): Decimal("10.0"),    # 10:00 CEST -> 0.20 (SNAP -0.02)
+        datetime(2026, 7, 15, 14, 0, tzinfo=timezone.utc): Decimal("5.0"),    # 16:00 CEST -> 0.22
+        datetime(2027, 1, 10, 10, 0, tzinfo=timezone.utc): Decimal("10.0"),   # 2027 Period 3 -> 0.23
+        datetime(2027, 2, 10, 10, 0, tzinfo=timezone.utc): Decimal("10.0"),   # 2027 Period 4 -> 0.25 (flat)
+    }
+    solar = {
+        datetime(2024, 6, 15, 10, 0, tzinfo=timezone.utc): Decimal("2.0"),
+        datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc): Decimal("3.0"),
+        datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc): Decimal("4.0"),
+    }
+
+    now_snap = datetime(2026, 7, 15, 12, 30, tzinfo=vienna)
+    grid_pts, solar_pts, summary_2026 = calculate_hourly_costs_breakdown_and_summary(
+        usage,
+        tariff,
+        vienna,
+        now_snap,
+        "wnsm:at001_cost",
+        target_daily_date="2026-07-15",
+        hourly_solar_usage_utc=solar,
+        solar_cost_statistic_id="wnsm:at001_solar_cost",
+    )
+
+    # Grid points start 2026-02-10 (excludes 2024 and 2026-01-15): 6 points total
+    assert len(grid_pts) == 6
+    assert grid_pts[0][1] == Decimal("2.10")   # 10 * 0.21
+    assert grid_pts[1][1] == Decimal("1.10")   # 5 * 0.22 (09:00 CEST)
+    # 10:00 CEST had 10 total - 4 solar = 6 grid kWh at (0.22 - 0.02) = 1.20
+    assert grid_pts[2][1] == Decimal("1.20")
+    assert grid_pts[3][1] == Decimal("1.10")   # 5 * 0.22 (16:00 CEST)
+    assert grid_pts[4][1] == Decimal("2.30")   # 2027-01-10 -> 0.23
+    assert grid_pts[5][1] == Decimal("2.50")   # 2027-02-10 -> 0.25
+
+    # Solar points start back in 2024-06-15 and cover all 8 timestamps >= 2024-05-01!
+    assert len(solar_pts) == 8
+    assert solar_pts[0][0] == datetime(2024, 6, 15, 10, 0, tzinfo=timezone.utc)
+    assert solar_pts[0][1] == Decimal("0.30")  # 2 * 0.15
+    assert solar_pts[-1][2] == Decimal("1.35")  # (2 + 3 + 4) * 0.15
+
+    # Quota only counts from 2026-02-06: 10 + 5 + 6 + 5 = 26 kWh (NOT 126 kWh!)
+    assert summary_2026.ytd_grid_net_kwh == 26.0
+    assert summary_2026.remaining_discount_kwh == 1974.0
+    assert summary_2026.sommer_snap_active is True
+    assert summary_2026.current_price_eur_per_kwh == 0.20
+    assert summary_2026.current_tariff_label == "Plan A Regular"
+    assert summary_2026.next_tariff_change_date == "2027-01-01"
+    assert summary_2026.next_tariff_label == "Plan A 2027"
+    assert summary_2026.next_tariff_price_eur_per_kwh == 0.23
+    # Solar YTD includes Jan 15 (3 kWh) + Jul 15 (4 kWh) = 7 kWh -> 1.05 EUR
+    assert summary_2026.ytd_solar_kwh == 7.0
+    assert summary_2026.solar_energy_cost_ytd_eur == 1.05
+    assert summary_2026.grid_energy_cost_ytd_eur == 5.50
+    # Grid base fee: Feb 6..28 (23/28 * 14 = 11.50) + Mar..Jun (4*14) + Jul 1..15 (15/31*14)
+    expected_grid_base = round(14.0 * 23 / 28 + 14.0 * 4 + 14.0 * 15 / 31, 2)
+    assert summary_2026.grid_base_fee_ytd_eur == expected_grid_base
+    # Solar base fee active Jan..Jun (6*5=30) + Jul 1..15 (15/31*5)
+    expected_solar_base = round(5.0 * 6 + 5.0 * 15 / 31, 2)
+    assert summary_2026.solar_base_fee_ytd_eur == expected_solar_base
+
+    # Check 2027 flat no-cap period after Feb 6, 2027
+    now_2027_p4 = datetime(2027, 2, 10, 12, 0, tzinfo=vienna)
+    _, _, summary_2027 = calculate_hourly_costs_breakdown_and_summary(
+        usage,
+        tariff,
+        vienna,
+        now_2027_p4,
+        "wnsm:at001_cost",
+        hourly_solar_usage_utc=solar,
+    )
+    assert summary_2027.current_tariff_label == "Plan B Flat"
+    assert summary_2027.current_price_eur_per_kwh == 0.25
+    assert summary_2027.remaining_discount_kwh is None
+    assert summary_2027.discount_used_percent is None
+    # Feb 2027 base fee: 5 days at 11.20 (2.00) + 5 days at 14.00 (2.50) + Jan (11.20) = 15.70
+    assert summary_2027.grid_base_fee_ytd_eur == round(11.20 + 11.20 * 5 / 28 + 14.00 * 5 / 28, 2)
+
+
+@pytest.mark.asyncio
+async def test_shifting_start_date_forward_zeroes_existing_pre_start_statistics():
+    vienna = ZoneInfo("Europe/Vienna")
+    hass = MagicMock()
+    recorder = MagicMock()
+
+    async def _exec(fn, *args):
+        return fn(*args)
+
+    recorder.async_add_executor_job = AsyncMock(side_effect=_exec)
+    mock_store = MagicMock()
+    mock_store.async_load = AsyncMock(return_value={})
+    mock_store.async_save = AsyncMock()
+
+    energy_stat_id = "wnsm:at001"
+    cost_stat_id = "wnsm:at001_cost"
+    t_jan = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+    t_feb = datetime(2026, 2, 10, 10, 0, tzinfo=timezone.utc)
+    tariff = _sample_tariff(start_date="2026-02-06")
+    now_local = datetime(2026, 12, 2, 10, 0, tzinfo=vienna)
+
+    with (
+        patch("wnsm.costs.get_instance", return_value=recorder),
+        patch("wnsm.costs.dt_util.get_default_time_zone", return_value=vienna),
+        patch("wnsm.costs.dt_util.now", return_value=now_local),
+        patch(
+            "wnsm.costs.statistics_during_period",
+            return_value={
+                energy_stat_id: [
+                    {"start": t_jan.timestamp(), "state": 5.0, "sum": 5.0},
+                    {"start": t_feb.timestamp(), "state": 3.0, "sum": 8.0},
+                ],
+                cost_stat_id: [
+                    {"start": t_jan.timestamp(), "state": 1.0, "sum": 1.0},
+                    {"start": t_feb.timestamp(), "state": 0.6, "sum": 1.6},
+                ],
+            },
+        ),
+        patch(
+            "wnsm.costs.get_last_statistics",
+            return_value={cost_stat_id: [{"start": t_feb.timestamp(), "sum": 1.6, "state": 0.6}]},
+        ),
+        patch("wnsm.costs.async_add_external_statistics") as add_ext,
+    ):
+        summary = await async_sync_cost_statistics(
+            hass,
+            "AT001",
+            tariff,
+            cost_store=mock_store,
+        )
+
+    assert summary is not None
+    assert summary.ytd_consumption_kwh == 3.0
+    add_ext.assert_called_once()
+    rows = add_ext.call_args.args[2]
+    assert len(rows) == 2
+    assert rows[0]["start"] == t_jan
+    assert rows[0]["state"] == 0.0
+    assert rows[0]["sum"] == 0.0
+    assert rows[1]["start"] == t_feb
+    assert rows[1]["state"] == 0.6
+    assert rows[1]["sum"] == 0.6
+
+
+@pytest.mark.asyncio
+async def test_options_flow_validates_solar_start_date_and_tariff_periods():
+    entry = MagicMock()
+    entry.options = {}
+    flow = WNSMOptionsFlow()
+    flow.hass = MagicMock()
+    flow.handler = "entry-1"
+    with patch.object(
+        type(flow), "config_entry", new_callable=lambda: property(lambda self: entry)
+    ):
+        bad_json = await flow.async_step_init(
+            {
+                CONF_SMART_POLLING: True,
+                CONF_SCAN_INTERVAL_HOURS: 6,
+                CONF_EXPOSE_QUARTER_HOUR_VALUES: True,
+                CONF_COST_TRACKING_ENABLED: True,
+                CONF_COST_START_DATE: "2026-02-06",
+                CONF_COST_SOLAR_START_DATE: "not-a-date",
+                CONF_COST_TARIFF_PERIODS: "{bad json",
+            }
+        )
+        assert bad_json["type"] == "form"
+        assert bad_json["errors"][CONF_COST_SOLAR_START_DATE] == "invalid_date"
+        assert bad_json["errors"][CONF_COST_TARIFF_PERIODS] == "invalid_tariff_periods"
+
+        good = await flow.async_step_init(
+            {
+                CONF_SMART_POLLING: True,
+                CONF_SCAN_INTERVAL_HOURS: 6,
+                CONF_EXPOSE_QUARTER_HOUR_VALUES: True,
+                CONF_COST_TRACKING_ENABLED: True,
+                CONF_COST_START_DATE: "2026-02-06",
+                CONF_COST_SOLAR_START_DATE: "2024-05-01",
+                CONF_COST_SOMMER_SNAP_DISCOUNT: 0.02,
+                CONF_COST_TARIFF_PERIODS: json.dumps(
+                    [{"start_date": "2026-02-06", "discounted_price": 0.20, "standard_price": 0.35}]
+                ),
+            }
+        )
+        assert good["type"] == "create_entry"
+        assert good["data"][CONF_COST_SOLAR_START_DATE] == "2024-05-01"
+        assert good["data"][CONF_COST_SOMMER_SNAP_DISCOUNT] == 0.02

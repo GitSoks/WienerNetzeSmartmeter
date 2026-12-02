@@ -601,6 +601,9 @@ class WNSMCurrentPriceSensor(_WNSMCostSensorBase):
     _attr_icon = "mdi:currency-eur"
     _cost_attribute_keys = (
         "current_tier",
+        "current_tariff_label",
+        "sommer_snap_active",
+        "sommer_snap_discount_eur_per_kwh",
         "discounted_price_eur_per_kwh",
         "standard_price_eur_per_kwh",
         "discount_threshold_kwh",
@@ -612,6 +615,11 @@ class WNSMCurrentPriceSensor(_WNSMCostSensorBase):
         "remaining_discount_kwh",
         "discount_used_percent",
         "monthly_base_fee_eur",
+        "next_tariff_change_date",
+        "next_tariff_label",
+        "next_tariff_price_eur_per_kwh",
+        "cost_start_date",
+        "solar_start_date",
         "cost_statistic_id",
         "solar_cost_statistic_id",
     )

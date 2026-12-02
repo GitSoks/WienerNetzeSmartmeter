@@ -40,7 +40,8 @@
   },
   "options": {
     "error": {
-      "invalid_date": "Bitte ein gültiges Startdatum im Format JJJJ-MM-TT eingeben"
+      "invalid_date": "Bitte ein gültiges Startdatum im Format JJJJ-MM-TT eingeben",
+      "invalid_tariff_periods": "Bitte ein gültiges JSON-Array mit Tarifperioden (JJJJ-MM-TT) eingeben"
     },
     "step": {
       "init": {
@@ -55,10 +56,13 @@
           "cost_energy_price_standard": "Arbeitspreis gesamt ab Schwellwert (EUR/kWh, brutto)",
           "cost_discount_threshold_kwh": "Jährliches Rabattkontingent (kWh/Kalenderjahr, 0 = Einheitspreis)",
           "cost_monthly_base_fee": "Monatliche Grundgebühr Netz gesamt (EUR/Monat, brutto)",
+          "cost_sommer_snap_discount": "Sommer-SNAP Rabatt Apr-Sep 10:00-16:00 (EUR/kWh, brutto)",
           "cost_solar_price": "Arbeitspreis Gemeinschafts-Solarstrom (EUR/kWh, brutto)",
           "cost_solar_monthly_base_fee": "Monatliche Grundgebühr Solarstrom (EUR/Monat, brutto)",
           "cost_include_base_fee_in_statistics": "Anteilige Grundgebühr in Energie-Dashboard-Statistik einrechnen",
-          "cost_start_date": "Startdatum für Kostenberechnung (JJJJ-MM-TT)"
+          "cost_start_date": "Startdatum für Kostenberechnung (JJJJ-MM-TT)",
+          "cost_solar_start_date": "Startdatum Solarvertrag (JJJJ-MM-TT, optional)",
+          "cost_tariff_periods": "Optionaler Tarifperioden-Zeitplan JSON (überschreibt Pauschalen)"
         }
       }
     }
