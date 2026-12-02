@@ -35,6 +35,7 @@ from .costs import (
     TariffConfig,
     async_sync_cost_statistics,
 )
+from .gea import async_discover_gea_participations, async_sync_gea_statistics
 from .importer import Importer, _unit_factor
 from .utils import before, today
 
@@ -419,21 +420,77 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
                 zaehlpunkt, granularity, importer, prev_entry.get("attributes", {})
             )
             attrs.update(consumption)
+            gea_summary, hourly_solar, qh_solar = await self._sync_meter_gea(
+                zaehlpunkt,
+                zp_response,
+                attrs,
+                importer.last_imported_hourly_usage,
+                prev_entry.get("gea_summary"),
+            )
+            if isinstance(attrs.get("quarter_hour_values"), list) and qh_solar:
+                enriched_qh = []
+                for slot in attrs["quarter_hour_values"]:
+                    slot_copy = dict(slot)
+                    if slot_copy.get("start") in qh_solar and slot_copy.get("value") is not None:
+                        sol_val = min(
+                            Decimal(str(slot_copy["value"])),
+                            max(Decimal("0"), qh_solar[slot_copy["start"]]),
+                        )
+                        grid_val = max(Decimal("0"), Decimal(str(slot_copy["value"])) - sol_val)
+                        slot_copy["solar"] = float(round(sol_val, 4))
+                        slot_copy["grid_net"] = float(round(grid_val, 4))
+                    enriched_qh.append(slot_copy)
+                attrs["quarter_hour_values"] = enriched_qh
+
             cost_summary = await self._sync_meter_costs(
                 zaehlpunkt,
                 attrs,
                 importer.last_imported_hourly_usage,
                 prev_entry.get("cost_summary"),
+                hourly_solar_usage=hourly_solar,
             )
         else:
+            gea_summary = None
             cost_summary = None
 
         attrs["last_updated"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         return {
             "meter_reading": meter_value,
             "attributes": attrs,
+            "gea_summary": gea_summary,
             "cost_summary": cost_summary,
         }
+
+    async def _sync_meter_gea(
+        self,
+        zaehlpunkt: str,
+        zp_response: dict[str, Any],
+        attrs: dict[str, Any],
+        recent_hourly_usage: dict[datetime, Decimal],
+        prev_gea_summary: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, dict[datetime, Decimal] | None, dict[str, Decimal]]:
+        """Sync community solar / GEA statistics and summary for non-feeding meters."""
+        if is_feeding_meter(attrs):
+            return None, None, {}
+        try:
+            participations = await async_discover_gea_participations(
+                self.async_smartmeter, zp_response, zaehlpunkt
+            )
+            if not participations:
+                return None, None, {}
+            summary, hourly_solar, qh_solar = await async_sync_gea_statistics(
+                self.hass,
+                self.async_smartmeter,
+                zaehlpunkt,
+                participations,
+                recent_total_hourly_usage=recent_hourly_usage,
+                target_daily_date=attrs.get("daily_consumption_date"),
+            )
+            if summary is not None:
+                return summary.to_dict(), hourly_solar, qh_solar
+        except Exception as exc:  # pylint: disable=broad-except
+            _LOGGER.warning("GEA community solar sync failed for %s: %s", zaehlpunkt, exc)
+        return prev_gea_summary, None, {}
 
     async def _sync_meter_costs(
         self,
@@ -441,6 +498,7 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
         attrs: dict[str, Any],
         recent_hourly_usage: dict[datetime, Decimal],
         prev_cost_summary: dict[str, Any] | None,
+        hourly_solar_usage: dict[datetime, Decimal] | None = None,
     ) -> dict[str, Any] | None:
         """Sync external cost statistics and return CostSummary dict for non-feeding meters."""
         if not self.tariff_config.enabled or is_feeding_meter(attrs):
@@ -453,6 +511,7 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
                 recent_hourly_usage=recent_hourly_usage,
                 target_daily_date=attrs.get("daily_consumption_date"),
                 cost_store=self._cost_store,
+                hourly_solar_usage=hourly_solar_usage,
             )
             if summary is not None:
                 return summary.to_dict()

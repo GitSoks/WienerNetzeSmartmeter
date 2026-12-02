@@ -55,6 +55,8 @@
           "cost_energy_price_standard": "Standard energy + grid price above threshold (EUR/kWh, gross)",
           "cost_discount_threshold_kwh": "Annual discount quota (kWh/calendar year, 0 = flat price)",
           "cost_monthly_base_fee": "Monthly base fee total (EUR/month, gross)",
+          "cost_solar_price": "Community solar energy price (EUR/kWh, gross)",
+          "cost_solar_monthly_base_fee": "Community solar monthly base fee (EUR/month, gross)",
           "cost_include_base_fee_in_statistics": "Include pro-rata base fee in Energy Dashboard cost statistic",
           "cost_start_date": "Cost calculation start date (YYYY-MM-DD)"
         }
@@ -74,6 +76,18 @@
       },
       "last_reading": {
         "name": "Last reading"
+      },
+      "daily_solar": {
+        "name": "Daily solar consumption"
+      },
+      "yearly_solar": {
+        "name": "Yearly solar consumption"
+      },
+      "solar_share": {
+        "name": "Solar self-sufficiency"
+      },
+      "daily_grid_net": {
+        "name": "Daily net grid consumption"
       },
       "daily_cost": {
         "name": "Daily cost"

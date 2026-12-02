@@ -21,6 +21,8 @@ from .const import (
     CONF_COST_MONTHLY_BASE_FEE,
     CONF_COST_PRICE_DISCOUNTED,
     CONF_COST_PRICE_STANDARD,
+    CONF_COST_SOLAR_MONTHLY_BASE_FEE,
+    CONF_COST_SOLAR_PRICE,
     CONF_COST_START_DATE,
     CONF_COST_TRACKING_ENABLED,
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
@@ -32,6 +34,8 @@ from .const import (
     DEFAULT_COST_MONTHLY_BASE_FEE,
     DEFAULT_COST_PRICE_DISCOUNTED,
     DEFAULT_COST_PRICE_STANDARD,
+    DEFAULT_COST_SOLAR_MONTHLY_BASE_FEE,
+    DEFAULT_COST_SOLAR_PRICE,
     DEFAULT_COST_TRACKING_ENABLED,
     DEFAULT_EXPOSE_QUARTER_HOUR_VALUES,
     DEFAULT_SCAN_INTERVAL_HOURS,
@@ -279,6 +283,21 @@ class WNSMOptionsFlow(config_entries.OptionsFlow):
                     CONF_COST_MONTHLY_BASE_FEE,
                     default=float(
                         current.get(CONF_COST_MONTHLY_BASE_FEE, DEFAULT_COST_MONTHLY_BASE_FEE)
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1000.0)),
+                vol.Required(
+                    CONF_COST_SOLAR_PRICE,
+                    default=float(
+                        current.get(CONF_COST_SOLAR_PRICE, DEFAULT_COST_SOLAR_PRICE)
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=10.0)),
+                vol.Required(
+                    CONF_COST_SOLAR_MONTHLY_BASE_FEE,
+                    default=float(
+                        current.get(
+                            CONF_COST_SOLAR_MONTHLY_BASE_FEE,
+                            DEFAULT_COST_SOLAR_MONTHLY_BASE_FEE,
+                        )
                     ),
                 ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1000.0)),
                 vol.Required(

@@ -80,6 +80,11 @@ class RoleType(enum.Enum):
     QUARTER_HOURLY_CONSUMING = "V002"  #: Consuming data is updated in quarter hour steps
     DAILY_FEEDING = "E001"  #: Feeding data is updated in daily steps
     QUARTER_HOURLY_FEEDING = "E002"  #: Feeding data is updated in quarter hour steps
+    GEA_ALLOCATED = "G002"  #: Community solar / GEA Eigenanteil (allocated generation share)
+    GEA_SELF_CONSUMPTION = "G003"  #: Community solar / GEA Eigendeckung (self-consumed solar)
+    GEA_RENEWABLE_SELF_CONSUMPTION = "G03R"  #: Community solar / GEA Erneuerbare Eigendeckung
+    GEA_NET_CONSUMPTION = "G01T"  #: Community solar / GEA Restnetzbezug
+    GEA_TOTAL_CONSUMPTION = "V02T"  #: Community solar / GEA relevant total consumption
 
 def build_access_token_args(**kwargs):
     """

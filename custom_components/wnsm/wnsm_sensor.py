@@ -38,32 +38,70 @@ _RESTORABLE_ATTR_KEYS = (
     "reading_estimated",
     "obis_code",
     "daily_consumption_kwh",
+    "daily_grid_net_kwh",
+    "daily_solar_kwh",
     "daily_energy_cost_eur",
+    "daily_grid_energy_cost_eur",
+    "daily_solar_energy_cost_eur",
     "daily_base_fee_eur",
+    "daily_solar_base_fee_eur",
     "daily_total_with_base_fee_eur",
     "effective_price_eur_per_kwh",
     "current_tier",
     "discounted_price_eur_per_kwh",
     "standard_price_eur_per_kwh",
     "discount_threshold_kwh",
+    "solar_price_eur_per_kwh",
+    "solar_monthly_base_fee_eur",
     "ytd_consumption_kwh",
+    "ytd_grid_net_kwh",
+    "ytd_solar_kwh",
     "remaining_discount_kwh",
     "discount_used_percent",
     "monthly_base_fee_eur",
     "cost_statistic_id",
+    "solar_cost_statistic_id",
     "energy_cost_ytd_eur",
+    "grid_energy_cost_ytd_eur",
+    "solar_energy_cost_ytd_eur",
     "base_fee_ytd_eur",
+    "grid_base_fee_ytd_eur",
+    "solar_base_fee_ytd_eur",
     "total_cost_ytd_eur",
+    "solar_savings_ytd_eur",
     "discounted_kwh_used",
     "standard_kwh_used",
     "year",
     "last_30d_kwh",
+    "last_30d_grid_net_kwh",
+    "last_30d_solar_kwh",
     "last_30d_energy_cost_eur",
     "current_month_kwh",
+    "current_month_grid_net_kwh",
+    "current_month_solar_kwh",
     "current_month_energy_cost_eur",
+    "current_month_solar_cost_eur",
     "current_month_total_with_base_fee_eur",
     "projected_monthly_kwh",
     "projected_energy_cost_eur",
+    "eg_id",
+    "eg_name",
+    "participation_from",
+    "daily_date",
+    "daily_allocated_kwh",
+    "daily_total_kwh",
+    "daily_solar_share_pct",
+    "daily_solar_pending",
+    "latest_nonzero_solar_date",
+    "latest_nonzero_solar_kwh",
+    "current_month_solar_share_pct",
+    "ytd_allocated_kwh",
+    "ytd_total_kwh",
+    "ytd_solar_share_pct",
+    "ytd_solar_utilization_pct",
+    "solar_statistic_id",
+    "solar_allocated_statistic_id",
+    "grid_net_statistic_id",
 )
 
 
@@ -101,6 +139,9 @@ class _WNSMCoordinatorEntity(CoordinatorEntity[WNSMDataUpdateCoordinator], Resto
     def _cost_summary(self) -> dict[str, Any]:
         return dict(self._entry().get("cost_summary") or {})
 
+    def _gea_summary(self) -> dict[str, Any]:
+        return dict(self._entry().get("gea_summary") or {})
+
     def _attr_or_restored(self, key: str) -> Any:
         attrs = self._entry_attrs()
         if key in attrs and attrs[key] is not None:
@@ -109,6 +150,12 @@ class _WNSMCoordinatorEntity(CoordinatorEntity[WNSMDataUpdateCoordinator], Resto
 
     def _cost_or_restored(self, key: str) -> Any:
         summary = self._cost_summary()
+        if key in summary and summary[key] is not None:
+            return summary[key]
+        return self._restored_attributes.get(key)
+
+    def _gea_or_restored(self, key: str) -> Any:
+        summary = self._gea_summary()
         if key in summary and summary[key] is not None:
             return summary[key]
         return self._restored_attributes.get(key)
@@ -519,8 +566,13 @@ class WNSMDailyCostSensor(_WNSMCostSensorBase):
     _cost_attribute_keys = (
         "daily_consumption_date",
         "daily_consumption_kwh",
+        "daily_grid_net_kwh",
+        "daily_solar_kwh",
         "daily_energy_cost_eur",
+        "daily_grid_energy_cost_eur",
+        "daily_solar_energy_cost_eur",
         "daily_base_fee_eur",
+        "daily_solar_base_fee_eur",
         "daily_total_with_base_fee_eur",
         "effective_price_eur_per_kwh",
     )
@@ -552,11 +604,16 @@ class WNSMCurrentPriceSensor(_WNSMCostSensorBase):
         "discounted_price_eur_per_kwh",
         "standard_price_eur_per_kwh",
         "discount_threshold_kwh",
+        "solar_price_eur_per_kwh",
+        "solar_monthly_base_fee_eur",
         "ytd_consumption_kwh",
+        "ytd_grid_net_kwh",
+        "ytd_solar_kwh",
         "remaining_discount_kwh",
         "discount_used_percent",
         "monthly_base_fee_eur",
         "cost_statistic_id",
+        "solar_cost_statistic_id",
     )
 
     def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
@@ -583,9 +640,16 @@ class WNSMYtdCostSensor(_WNSMCostSensorBase):
     _attr_icon = "mdi:cash-multiple"
     _cost_attribute_keys = (
         "energy_cost_ytd_eur",
+        "grid_energy_cost_ytd_eur",
+        "solar_energy_cost_ytd_eur",
         "base_fee_ytd_eur",
+        "grid_base_fee_ytd_eur",
+        "solar_base_fee_ytd_eur",
         "total_cost_ytd_eur",
+        "solar_savings_ytd_eur",
         "ytd_consumption_kwh",
+        "ytd_grid_net_kwh",
+        "ytd_solar_kwh",
         "remaining_discount_kwh",
         "discounted_kwh_used",
         "standard_kwh_used",
@@ -616,11 +680,17 @@ class WNSMMonthlyCostProjectionSensor(_WNSMCostSensorBase):
     _attr_icon = "mdi:chart-line"
     _cost_attribute_keys = (
         "last_30d_kwh",
+        "last_30d_grid_net_kwh",
+        "last_30d_solar_kwh",
         "last_30d_energy_cost_eur",
         "current_month_kwh",
+        "current_month_grid_net_kwh",
+        "current_month_solar_kwh",
         "current_month_energy_cost_eur",
+        "current_month_solar_cost_eur",
         "current_month_total_with_base_fee_eur",
         "monthly_base_fee_eur",
+        "solar_monthly_base_fee_eur",
         "projected_monthly_kwh",
         "projected_energy_cost_eur",
     )
@@ -632,6 +702,160 @@ class WNSMMonthlyCostProjectionSensor(_WNSMCostSensorBase):
     @property
     def native_value(self) -> float | None:
         val = self._cost_summary().get("monthly_cost_estimate_eur")
+        if val is not None:
+            return val
+        return self._restored_native_value
+
+
+class _WNSMGeaSensorBase(_WNSMCoordinatorEntity):
+    """Shared attribute helper for community solar / GEA sensor entities."""
+
+    _gea_attribute_keys: tuple[str, ...] = ()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key in self._gea_attribute_keys:
+            val = self._gea_or_restored(key)
+            if val is not None:
+                result[key] = val
+        return result
+
+
+class WNSMDailySolarSensor(_WNSMGeaSensorBase):
+    """Dedicated sensor exposing daily community solar consumption (G003 Eigendeckung) in kWh."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "daily_solar"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 3
+    _attr_icon = "mdi:solar-power-variant"
+    _gea_attribute_keys = (
+        "daily_date",
+        "daily_allocated_kwh",
+        "daily_grid_net_kwh",
+        "daily_total_kwh",
+        "daily_solar_share_pct",
+        "daily_solar_pending",
+        "latest_nonzero_solar_date",
+        "latest_nonzero_solar_kwh",
+        "eg_name",
+        "participation_from",
+        "solar_statistic_id",
+        "solar_allocated_statistic_id",
+    )
+
+    def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
+        super().__init__(coordinator, zaehlpunkt)
+        self._attr_unique_id = f"{zaehlpunkt}_daily_solar"
+
+    @property
+    def native_value(self) -> float | None:
+        val = self._gea_summary().get("daily_solar_kwh")
+        if val is not None:
+            return val
+        return self._restored_native_value
+
+
+class WNSMYtdSolarSensor(_WNSMGeaSensorBase):
+    """Dedicated sensor exposing cumulative calendar-year community solar consumption in kWh."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "yearly_solar"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 2
+    _attr_icon = "mdi:solar-power"
+    _gea_attribute_keys = (
+        "ytd_allocated_kwh",
+        "ytd_grid_net_kwh",
+        "ytd_total_kwh",
+        "ytd_solar_share_pct",
+        "ytd_solar_utilization_pct",
+        "current_month_solar_kwh",
+        "current_month_solar_share_pct",
+        "latest_nonzero_solar_date",
+        "latest_nonzero_solar_kwh",
+        "year",
+        "eg_name",
+        "solar_statistic_id",
+    )
+
+    def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
+        super().__init__(coordinator, zaehlpunkt)
+        self._attr_unique_id = f"{zaehlpunkt}_yearly_solar"
+
+    @property
+    def native_value(self) -> float | None:
+        val = self._gea_summary().get("ytd_solar_kwh")
+        if val is not None:
+            return val
+        return self._restored_native_value
+
+
+class WNSMSolarShareSensor(_WNSMGeaSensorBase):
+    """Dedicated sensor exposing YTD community solar self-sufficiency share in %."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "solar_share"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "%"
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:solar-panel"
+    _gea_attribute_keys = (
+        "daily_solar_share_pct",
+        "daily_solar_kwh",
+        "current_month_solar_share_pct",
+        "current_month_solar_kwh",
+        "ytd_solar_kwh",
+        "ytd_allocated_kwh",
+        "ytd_grid_net_kwh",
+        "ytd_total_kwh",
+        "ytd_solar_utilization_pct",
+        "year",
+        "eg_name",
+    )
+
+    def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
+        super().__init__(coordinator, zaehlpunkt)
+        self._attr_unique_id = f"{zaehlpunkt}_solar_share"
+
+    @property
+    def native_value(self) -> float | None:
+        val = self._gea_summary().get("ytd_solar_share_pct")
+        if val is not None:
+            return val
+        return self._restored_native_value
+
+
+class WNSMDailyGridNetSensor(_WNSMGeaSensorBase):
+    """Dedicated sensor exposing daily net grid import (Restnetzbezug = V002 - G003) in kWh."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "daily_grid_net"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 3
+    _attr_icon = "mdi:transmission-tower"
+    _gea_attribute_keys = (
+        "daily_date",
+        "daily_total_kwh",
+        "daily_solar_kwh",
+        "daily_solar_pending",
+        "current_month_grid_net_kwh",
+        "ytd_grid_net_kwh",
+        "grid_net_statistic_id",
+    )
+
+    def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
+        super().__init__(coordinator, zaehlpunkt)
+        self._attr_unique_id = f"{zaehlpunkt}_daily_grid_net"
+
+    @property
+    def native_value(self) -> float | None:
+        val = self._gea_summary().get("daily_grid_net_kwh")
         if val is not None:
             return val
         return self._restored_native_value

@@ -30,6 +30,11 @@ TO_REDACT = {
     "longitude",
     "latitude",
     "cost_statistic_id",
+    "solar_cost_statistic_id",
+    "solar_statistic_id",
+    "solar_allocated_statistic_id",
+    "grid_net_statistic_id",
+    "eg_id",
 }
 
 
@@ -47,12 +52,20 @@ def _summarize_meter_diagnostics(
         if isinstance(raw_cost, dict)
         else None
     )
+    raw_gea = entry_data.get("gea_summary")
+    redacted_gea = (
+        async_redact_data(dict(raw_gea), TO_REDACT)
+        if isinstance(raw_gea, dict)
+        else None
+    )
     short_suffix = zaehlpunkt[-4:] if len(zaehlpunkt) >= 4 else zaehlpunkt
     summary_payload: dict[str, Any] = {
         "suffix": f"...{short_suffix}",
         "meter_reading": entry_data.get("meter_reading"),
         "attributes": redacted_attrs,
     }
+    if redacted_gea is not None:
+        summary_payload["gea_summary"] = redacted_gea
     if redacted_cost is not None:
         summary_payload["cost_summary"] = redacted_cost
     return f"meter_{index}", summary_payload

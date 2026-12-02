@@ -697,6 +697,38 @@ class Smartmeter:
         valid_obis_data = self.find_valid_obis_data(zaehlwerke)
         return valid_obis_data
 
+    def zaehlwerke(self, customer_id: str = None, zaehlpunkt: str = None):
+        """Return meter register / profile role definitions for a Zaehlpunkt."""
+        if customer_id is None or zaehlpunkt is None:
+            resolved_cid, resolved_zp, _ = self.get_zaehlpunkt(zaehlpunkt)
+            customer_id = customer_id or resolved_cid
+            zaehlpunkt = zaehlpunkt or resolved_zp
+        return self._call_api(
+            f"user/zaehlpunkte/{customer_id}/{zaehlpunkt}/zaehlwerke",
+            const.API_URL_ALT,
+        )
+
+    def energiegemeinschaften(self, customer_id: str = None, zaehlpunkt: str = None):
+        """Return energy community / GEA participations for a Zaehlpunkt, or [] if none."""
+        if customer_id is None or zaehlpunkt is None:
+            resolved_cid, resolved_zp, _ = self.get_zaehlpunkt(zaehlpunkt)
+            customer_id = customer_id or resolved_cid
+            zaehlpunkt = zaehlpunkt or resolved_zp
+        try:
+            result = self._call_api(
+                f"user/zaehlpunkte/{customer_id}/{zaehlpunkt}/energiegemeinschaften",
+                const.API_URL_ALT,
+            )
+        except SmartmeterQueryError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        if isinstance(result, list):
+            return result
+        if isinstance(result, dict):
+            return [result]
+        return []
+
     def bewegungsdaten(
         self,
         zaehlpunktnummer: str = None,
@@ -704,6 +736,8 @@ class Smartmeter:
         date_until: date = None,
         valuetype: const.ValueType = const.ValueType.QUARTER_HOUR,
         aggregat: str = None,
+        rolle: str = None,
+        eg_id: str = None,
     ):
         """
         Query historical data in a batch
@@ -712,16 +746,17 @@ class Smartmeter:
         """
         customer_id, zaehlpunkt, anlagetype = self.get_zaehlpunkt(zaehlpunktnummer)
 
-        if anlagetype == const.AnlagenType.FEEDING:
-            if valuetype == const.ValueType.DAY:
-                rolle = const.RoleType.DAILY_FEEDING.value
+        if rolle is None:
+            if anlagetype == const.AnlagenType.FEEDING:
+                if valuetype == const.ValueType.DAY:
+                    rolle = const.RoleType.DAILY_FEEDING.value
+                else:
+                    rolle = const.RoleType.QUARTER_HOURLY_FEEDING.value
             else:
-                rolle = const.RoleType.QUARTER_HOURLY_FEEDING.value
-        else:
-            if valuetype == const.ValueType.DAY:
-                rolle = const.RoleType.DAILY_CONSUMING.value
-            else:
-                rolle = const.RoleType.QUARTER_HOURLY_CONSUMING.value
+                if valuetype == const.ValueType.DAY:
+                    rolle = const.RoleType.DAILY_CONSUMING.value
+                else:
+                    rolle = const.RoleType.QUARTER_HOURLY_CONSUMING.value
 
         if date_until is None:
             date_until = date.today()
@@ -742,6 +777,8 @@ class Smartmeter:
             "aggregat": aggregat or "NONE",
             "wandler": "false"
         }
+        if eg_id:
+            query["egId"] = eg_id
 
         extra = {
             # For this API Call, requesting json is important!

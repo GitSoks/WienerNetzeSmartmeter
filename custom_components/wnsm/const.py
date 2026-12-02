@@ -19,6 +19,8 @@ CONF_COST_PRICE_DISCOUNTED = "cost_energy_price_discounted"
 CONF_COST_PRICE_STANDARD = "cost_energy_price_standard"
 CONF_COST_DISCOUNT_THRESHOLD_KWH = "cost_discount_threshold_kwh"
 CONF_COST_MONTHLY_BASE_FEE = "cost_monthly_base_fee"
+CONF_COST_SOLAR_PRICE = "cost_solar_price"
+CONF_COST_SOLAR_MONTHLY_BASE_FEE = "cost_solar_monthly_base_fee"
 CONF_COST_INCLUDE_BASE_FEE_IN_STATS = "cost_include_base_fee_in_statistics"
 CONF_COST_START_DATE = "cost_start_date"
 
@@ -27,6 +29,8 @@ DEFAULT_COST_PRICE_DISCOUNTED = 0.0
 DEFAULT_COST_PRICE_STANDARD = 0.0
 DEFAULT_COST_DISCOUNT_THRESHOLD_KWH = 0.0
 DEFAULT_COST_MONTHLY_BASE_FEE = 0.0
+DEFAULT_COST_SOLAR_PRICE = 0.0
+DEFAULT_COST_SOLAR_MONTHLY_BASE_FEE = 0.0
 DEFAULT_COST_INCLUDE_BASE_FEE_IN_STATS = False
 DEFAULT_COST_CURRENCY = "EUR"
 
@@ -62,7 +66,8 @@ ATTRS_ZAEHLPUNKTE_CALL = [
     ("isDefault", "default"),
     ("isActive", "active"),
     ("isSmartMeterMarketReady", "smartMeterReady"),
-    ("idexStatus.granularity.status", "granularity")
+    ("idexStatus.granularity.status", "granularity"),
+    ("energiegemeinschaft", "energiegemeinschaft"),
 ]
 
 ATTRS_CONSUMPTIONS_CALL = [

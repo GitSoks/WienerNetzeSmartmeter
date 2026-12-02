@@ -54,7 +54,9 @@
           "cost_energy_price_discounted": "Arbeitspreis gesamt mit Rabatt (EUR/kWh, brutto)",
           "cost_energy_price_standard": "Arbeitspreis gesamt ab Schwellwert (EUR/kWh, brutto)",
           "cost_discount_threshold_kwh": "Jährliches Rabattkontingent (kWh/Kalenderjahr, 0 = Einheitspreis)",
-          "cost_monthly_base_fee": "Monatliche Grundgebühr gesamt (EUR/Monat, brutto)",
+          "cost_monthly_base_fee": "Monatliche Grundgebühr Netz gesamt (EUR/Monat, brutto)",
+          "cost_solar_price": "Arbeitspreis Gemeinschafts-Solarstrom (EUR/kWh, brutto)",
+          "cost_solar_monthly_base_fee": "Monatliche Grundgebühr Solarstrom (EUR/Monat, brutto)",
           "cost_include_base_fee_in_statistics": "Anteilige Grundgebühr in Energie-Dashboard-Statistik einrechnen",
           "cost_start_date": "Startdatum für Kostenberechnung (JJJJ-MM-TT)"
         }
@@ -74,6 +76,18 @@
       },
       "last_reading": {
         "name": "Letzte Ablesung"
+      },
+      "daily_solar": {
+        "name": "Tages-Solarbezug"
+      },
+      "yearly_solar": {
+        "name": "Jahres-Solarbezug"
+      },
+      "solar_share": {
+        "name": "Solar-Autarkie"
+      },
+      "daily_grid_net": {
+        "name": "Tages-Netzbezug"
       },
       "daily_cost": {
         "name": "Tageskosten"

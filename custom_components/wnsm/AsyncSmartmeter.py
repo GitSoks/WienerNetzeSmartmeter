@@ -177,14 +177,40 @@ class AsyncSmartmeter:
         smart_meter_ready = zaehlpunkt_response.get("smartMeterReady", True) is not False
         return active and smart_meter_ready
 
-    async def get_bewegungsdaten(self, zaehlpunkt: str, start: datetime = None, end: datetime = None, granularity: ValueType = ValueType.QUARTER_HOUR):
-        """Return three years of historic quarter-hourly data"""
+    async def get_energiegemeinschaften(self, customer_id: str | None, zaehlpunkt: str) -> list[dict]:
+        """Return energy community / GEA participations for a Zaehlpunkt."""
         response = await self.hass.async_add_executor_job(
-            self.smartmeter.bewegungsdaten,
+            self.smartmeter.energiegemeinschaften,
+            customer_id,
             zaehlpunkt,
-            start,
-            end,
-            granularity
+        )
+        if isinstance(response, list):
+            return [item for item in response if isinstance(item, dict)]
+        return []
+
+    async def get_bewegungsdaten(
+        self,
+        zaehlpunkt: str,
+        start: datetime = None,
+        end: datetime = None,
+        granularity: ValueType = ValueType.QUARTER_HOUR,
+        rolle: str | None = None,
+        eg_id: str | None = None,
+    ):
+        """Return historic quarter-hourly or daily bewegungsdaten (optionally for a GEA role)."""
+        kwargs = {}
+        if rolle is not None:
+            kwargs["rolle"] = rolle
+        if eg_id is not None:
+            kwargs["eg_id"] = eg_id
+        response = await self.hass.async_add_executor_job(
+            lambda: self.smartmeter.bewegungsdaten(
+                zaehlpunkt,
+                start,
+                end,
+                granularity,
+                **kwargs,
+            )
         )
         if "Exception" in response:
             raise RuntimeError(f"Cannot access bewegungsdaten: {response}")

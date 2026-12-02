@@ -19,11 +19,15 @@ from .wnsm_sensor import (
     WNSMCurrentPriceSensor,
     WNSMDailyConsumptionSensor,
     WNSMDailyCostSensor,
+    WNSMDailyGridNetSensor,
+    WNSMDailySolarSensor,
     WNSMLastReadingSensor,
     WNSMMonthlyCostProjectionSensor,
     WNSMPeakLoadSensor,
     WNSMSensor,
+    WNSMSolarShareSensor,
     WNSMYtdCostSensor,
+    WNSMYtdSolarSensor,
 )
 
 # Time between updating data from Wiener Netze (used by legacy YAML platform)
@@ -49,7 +53,8 @@ async def async_setup_entry(
     entities = []
     for zp in coordinator.zaehlpunkte_config:
         zp_num = zp["zaehlpunktnummer"]
-        zp_attrs = dict((coordinator.data or {}).get(zp_num, {}).get("attributes") or {})
+        zp_entry = (coordinator.data or {}).get(zp_num, {})
+        zp_attrs = dict(zp_entry.get("attributes") or {})
         entities.extend(
             [
                 WNSMSensor(coordinator=coordinator, zaehlpunkt=zp_num),
@@ -59,17 +64,32 @@ async def async_setup_entry(
                 WNSMLastReadingSensor(coordinator, zp_num),
             ]
         )
-        tariff_cfg = getattr(coordinator, "tariff_config", None)
-        cost_enabled = getattr(tariff_cfg, "enabled", False) is True
-        if cost_enabled and not is_feeding_meter(zp_attrs or zp):
-            entities.extend(
-                [
-                    WNSMDailyCostSensor(coordinator, zp_num),
-                    WNSMCurrentPriceSensor(coordinator, zp_num),
-                    WNSMYtdCostSensor(coordinator, zp_num),
-                    WNSMMonthlyCostProjectionSensor(coordinator, zp_num),
-                ]
+        if not is_feeding_meter(zp_attrs or zp):
+            eg_raw = zp_attrs.get("energiegemeinschaft") or zp.get("energiegemeinschaft")
+            has_gea = isinstance(zp_entry.get("gea_summary"), dict) or (
+                isinstance(eg_raw, str)
+                and eg_raw.upper() in {"TEILNEHMEND", "PARTICIPATING", "ACTIVE", "TRUE"}
             )
+            if has_gea:
+                entities.extend(
+                    [
+                        WNSMDailySolarSensor(coordinator, zp_num),
+                        WNSMYtdSolarSensor(coordinator, zp_num),
+                        WNSMSolarShareSensor(coordinator, zp_num),
+                        WNSMDailyGridNetSensor(coordinator, zp_num),
+                    ]
+                )
+            tariff_cfg = getattr(coordinator, "tariff_config", None)
+            cost_enabled = getattr(tariff_cfg, "enabled", False) is True
+            if cost_enabled:
+                entities.extend(
+                    [
+                        WNSMDailyCostSensor(coordinator, zp_num),
+                        WNSMCurrentPriceSensor(coordinator, zp_num),
+                        WNSMYtdCostSensor(coordinator, zp_num),
+                        WNSMMonthlyCostProjectionSensor(coordinator, zp_num),
+                    ]
+                )
     async_add_entities(entities)
 
 
