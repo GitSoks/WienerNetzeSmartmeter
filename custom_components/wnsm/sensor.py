@@ -13,13 +13,17 @@ from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 import voluptuous as vol
 
 from .const import DOMAIN
-from .coordinator import WNSMDataUpdateCoordinator
+from .coordinator import WNSMDataUpdateCoordinator, is_feeding_meter
 from .wnsm_sensor import (
     WNSMBaseLoadSensor,
+    WNSMCurrentPriceSensor,
     WNSMDailyConsumptionSensor,
+    WNSMDailyCostSensor,
     WNSMLastReadingSensor,
+    WNSMMonthlyCostProjectionSensor,
     WNSMPeakLoadSensor,
     WNSMSensor,
+    WNSMYtdCostSensor,
 )
 
 # Time between updating data from Wiener Netze (used by legacy YAML platform)
@@ -45,6 +49,7 @@ async def async_setup_entry(
     entities = []
     for zp in coordinator.zaehlpunkte_config:
         zp_num = zp["zaehlpunktnummer"]
+        zp_attrs = dict((coordinator.data or {}).get(zp_num, {}).get("attributes") or {})
         entities.extend(
             [
                 WNSMSensor(coordinator=coordinator, zaehlpunkt=zp_num),
@@ -54,6 +59,17 @@ async def async_setup_entry(
                 WNSMLastReadingSensor(coordinator, zp_num),
             ]
         )
+        tariff_cfg = getattr(coordinator, "tariff_config", None)
+        cost_enabled = getattr(tariff_cfg, "enabled", False) is True
+        if cost_enabled and not is_feeding_meter(zp_attrs or zp):
+            entities.extend(
+                [
+                    WNSMDailyCostSensor(coordinator, zp_num),
+                    WNSMCurrentPriceSensor(coordinator, zp_num),
+                    WNSMYtdCostSensor(coordinator, zp_num),
+                    WNSMMonthlyCostProjectionSensor(coordinator, zp_num),
+                ]
+            )
     async_add_entities(entities)
 
 

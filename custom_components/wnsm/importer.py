@@ -79,6 +79,7 @@ class Importer:
         self.async_smartmeter = async_smartmeter
         self.last_bewegungsdaten: Optional[dict] = None
         self.last_import_status: str = "unknown"
+        self.last_imported_hourly_usage: dict[datetime, Decimal] = {}
 
     def is_last_inserted_stat_valid(self, last_inserted_stat):
         return (
@@ -128,6 +129,7 @@ class Importer:
         # It is crucial to use get_instance here!
         self.last_bewegungsdaten = None
         self.last_import_status = "unknown"
+        self.last_imported_hourly_usage = {}
         last_inserted_stat = await get_instance(
             self.hass
         ).async_add_executor_job(
@@ -284,6 +286,7 @@ class Importer:
         for ts, usage in sorted(dates.items(), key=itemgetter(0)):
             total_usage += usage
             statistics.append(StatisticData(start=ts, sum=total_usage, state=float(usage)))
+        self.last_imported_hourly_usage = dict(dates)
         _LOGGER.debug(f"Importing statistics from {statistics[0]} to {statistics[-1]}")
         async_add_external_statistics(self.hass, metadata, statistics)
         return total_usage

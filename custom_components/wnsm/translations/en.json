@@ -39,14 +39,24 @@
     }
   },
   "options": {
+    "error": {
+      "invalid_date": "Enter a valid start date in YYYY-MM-DD format"
+    },
     "step": {
       "init": {
         "title": "Wiener Netze Smartmeter Options",
-        "description": "Configure smart morning polling, fallback interval, and exposed 15-minute data attributes.",
+        "description": "Configure smart morning polling, 15-minute attributes, and tiered electricity cost tracking.",
         "data": {
           "smart_polling": "Smart polling (aligned with Wiener Netze morning publish window)",
           "scan_interval_hours": "Fallback polling interval (hours)",
-          "expose_quarter_hour_values": "Expose quarter-hour values attribute"
+          "expose_quarter_hour_values": "Expose quarter-hour values attribute",
+          "cost_tracking_enabled": "Enable electricity cost tracking",
+          "cost_energy_price_discounted": "Discounted energy + grid price (EUR/kWh, gross)",
+          "cost_energy_price_standard": "Standard energy + grid price above threshold (EUR/kWh, gross)",
+          "cost_discount_threshold_kwh": "Annual discount quota (kWh/calendar year, 0 = flat price)",
+          "cost_monthly_base_fee": "Monthly base fee total (EUR/month, gross)",
+          "cost_include_base_fee_in_statistics": "Include pro-rata base fee in Energy Dashboard cost statistic",
+          "cost_start_date": "Cost calculation start date (YYYY-MM-DD)"
         }
       }
     }
@@ -64,6 +74,18 @@
       },
       "last_reading": {
         "name": "Last reading"
+      },
+      "daily_cost": {
+        "name": "Daily cost"
+      },
+      "current_electricity_price": {
+        "name": "Current electricity price"
+      },
+      "yearly_cost": {
+        "name": "Yearly cost"
+      },
+      "monthly_cost_estimate": {
+        "name": "Monthly cost estimate"
       }
     },
     "binary_sensor": {

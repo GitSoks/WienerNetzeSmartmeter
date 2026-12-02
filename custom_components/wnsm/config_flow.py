@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 import logging
 from typing import Any, Optional
 
@@ -15,15 +16,29 @@ from .api import Smartmeter
 from .api.errors import SmartmeterConnectionError, SmartmeterError, SmartmeterLoginError
 from .const import (
     ATTRS_ZAEHLPUNKTE_CALL,
+    CONF_COST_DISCOUNT_THRESHOLD_KWH,
+    CONF_COST_INCLUDE_BASE_FEE_IN_STATS,
+    CONF_COST_MONTHLY_BASE_FEE,
+    CONF_COST_PRICE_DISCOUNTED,
+    CONF_COST_PRICE_STANDARD,
+    CONF_COST_START_DATE,
+    CONF_COST_TRACKING_ENABLED,
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
     CONF_SCAN_INTERVAL_HOURS,
     CONF_SMART_POLLING,
     CONF_ZAEHLPUNKTE,
+    DEFAULT_COST_DISCOUNT_THRESHOLD_KWH,
+    DEFAULT_COST_INCLUDE_BASE_FEE_IN_STATS,
+    DEFAULT_COST_MONTHLY_BASE_FEE,
+    DEFAULT_COST_PRICE_DISCOUNTED,
+    DEFAULT_COST_PRICE_STANDARD,
+    DEFAULT_COST_TRACKING_ENABLED,
     DEFAULT_EXPOSE_QUARTER_HOUR_VALUES,
     DEFAULT_SCAN_INTERVAL_HOURS,
     DEFAULT_SMART_POLLING,
     DOMAIN,
 )
+from .costs import default_cost_start_date
 from .utils import translate_dict
 
 _LOGGER = logging.getLogger(__name__)
@@ -196,35 +211,89 @@ class WienerNetzeSmartMeterCustomConfigFlow(config_entries.ConfigFlow, domain=DO
 
 
 class WNSMOptionsFlow(config_entries.OptionsFlow):
-    """Options flow for polling interval, smart schedule, and quarter-hour attributes."""
+    """Options flow for polling, quarter-hour attributes, and electricity cost tracking."""
 
     async def async_step_init(self, user_input: Optional[dict[str, Any]] = None):
         """Manage the integration options."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+        errors: dict[str, str] = {}
+        current = user_input if user_input is not None else self.config_entry.options
 
-        scan_default = int(
-            self.config_entry.options.get(
-                CONF_SCAN_INTERVAL_HOURS, DEFAULT_SCAN_INTERVAL_HOURS
-            )
-        )
-        smart_polling_default = bool(
-            self.config_entry.options.get(
-                CONF_SMART_POLLING, DEFAULT_SMART_POLLING
-            )
-        )
-        qh_default = bool(
-            self.config_entry.options.get(
-                CONF_EXPOSE_QUARTER_HOUR_VALUES, DEFAULT_EXPOSE_QUARTER_HOUR_VALUES
-            )
-        )
+        if user_input is not None:
+            if CONF_COST_START_DATE in user_input:
+                raw_start = str(user_input[CONF_COST_START_DATE]).strip()
+                try:
+                    normalized_start = date.fromisoformat(raw_start).isoformat()
+                except ValueError:
+                    errors[CONF_COST_START_DATE] = "invalid_date"
+                else:
+                    cleaned = {**user_input, CONF_COST_START_DATE: normalized_start}
+                    return self.async_create_entry(title="", data=cleaned)
+            else:
+                return self.async_create_entry(title="", data=dict(user_input))
+
         schema = vol.Schema(
             {
-                vol.Required(CONF_SMART_POLLING, default=smart_polling_default): bool,
-                vol.Required(CONF_SCAN_INTERVAL_HOURS, default=scan_default): vol.All(
-                    vol.Coerce(int), vol.Range(min=1, max=24)
-                ),
-                vol.Required(CONF_EXPOSE_QUARTER_HOUR_VALUES, default=qh_default): bool,
+                vol.Required(
+                    CONF_SMART_POLLING,
+                    default=bool(current.get(CONF_SMART_POLLING, DEFAULT_SMART_POLLING)),
+                ): bool,
+                vol.Required(
+                    CONF_SCAN_INTERVAL_HOURS,
+                    default=int(current.get(CONF_SCAN_INTERVAL_HOURS, DEFAULT_SCAN_INTERVAL_HOURS)),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=24)),
+                vol.Required(
+                    CONF_EXPOSE_QUARTER_HOUR_VALUES,
+                    default=bool(
+                        current.get(
+                            CONF_EXPOSE_QUARTER_HOUR_VALUES, DEFAULT_EXPOSE_QUARTER_HOUR_VALUES
+                        )
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_COST_TRACKING_ENABLED,
+                    default=bool(
+                        current.get(CONF_COST_TRACKING_ENABLED, DEFAULT_COST_TRACKING_ENABLED)
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_COST_PRICE_DISCOUNTED,
+                    default=float(
+                        current.get(CONF_COST_PRICE_DISCOUNTED, DEFAULT_COST_PRICE_DISCOUNTED)
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=10.0)),
+                vol.Required(
+                    CONF_COST_PRICE_STANDARD,
+                    default=float(
+                        current.get(CONF_COST_PRICE_STANDARD, DEFAULT_COST_PRICE_STANDARD)
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=10.0)),
+                vol.Required(
+                    CONF_COST_DISCOUNT_THRESHOLD_KWH,
+                    default=float(
+                        current.get(
+                            CONF_COST_DISCOUNT_THRESHOLD_KWH, DEFAULT_COST_DISCOUNT_THRESHOLD_KWH
+                        )
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1000000.0)),
+                vol.Required(
+                    CONF_COST_MONTHLY_BASE_FEE,
+                    default=float(
+                        current.get(CONF_COST_MONTHLY_BASE_FEE, DEFAULT_COST_MONTHLY_BASE_FEE)
+                    ),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1000.0)),
+                vol.Required(
+                    CONF_COST_INCLUDE_BASE_FEE_IN_STATS,
+                    default=bool(
+                        current.get(
+                            CONF_COST_INCLUDE_BASE_FEE_IN_STATS,
+                            DEFAULT_COST_INCLUDE_BASE_FEE_IN_STATS,
+                        )
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_COST_START_DATE,
+                    default=str(current.get(CONF_COST_START_DATE, default_cost_start_date())),
+                ): cv.string,
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

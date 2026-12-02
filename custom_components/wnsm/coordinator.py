@@ -11,6 +11,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -27,6 +28,12 @@ from .const import (
     DEFAULT_SCAN_INTERVAL_HOURS,
     DEFAULT_SMART_POLLING,
     DOMAIN,
+)
+from .costs import (
+    COST_STATE_STORAGE_KEY,
+    COST_STATE_STORAGE_VERSION,
+    TariffConfig,
+    async_sync_cost_statistics,
 )
 from .importer import Importer, _unit_factor
 from .utils import before, today
@@ -274,6 +281,10 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
         self.zaehlpunkte_config: list[dict[str, Any]] = list(
             config_entry.data.get(CONF_ZAEHLPUNKTE, [])
         )
+        self.tariff_config = TariffConfig.from_options(config_entry.options)
+        self._cost_store = Store(
+            hass, COST_STATE_STORAGE_VERSION, COST_STATE_STORAGE_KEY
+        )
         self.smartmeter = Smartmeter(
             username=config_entry.data[CONF_USERNAME],
             password=config_entry.data[CONF_PASSWORD],
@@ -408,12 +419,46 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
                 zaehlpunkt, granularity, importer, prev_entry.get("attributes", {})
             )
             attrs.update(consumption)
+            cost_summary = await self._sync_meter_costs(
+                zaehlpunkt,
+                attrs,
+                importer.last_imported_hourly_usage,
+                prev_entry.get("cost_summary"),
+            )
+        else:
+            cost_summary = None
 
         attrs["last_updated"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         return {
             "meter_reading": meter_value,
             "attributes": attrs,
+            "cost_summary": cost_summary,
         }
+
+    async def _sync_meter_costs(
+        self,
+        zaehlpunkt: str,
+        attrs: dict[str, Any],
+        recent_hourly_usage: dict[datetime, Decimal],
+        prev_cost_summary: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Sync external cost statistics and return CostSummary dict for non-feeding meters."""
+        if not self.tariff_config.enabled or is_feeding_meter(attrs):
+            return None
+        try:
+            summary = await async_sync_cost_statistics(
+                self.hass,
+                zaehlpunkt,
+                self.tariff_config,
+                recent_hourly_usage=recent_hourly_usage,
+                target_daily_date=attrs.get("daily_consumption_date"),
+                cost_store=self._cost_store,
+            )
+            if summary is not None:
+                return summary.to_dict()
+        except Exception as exc:  # pylint: disable=broad-except
+            _LOGGER.warning("Cost statistics sync failed for %s: %s", zaehlpunkt, exc)
+        return prev_cost_summary
 
     def _update_polling_schedule(self, results: dict[str, dict[str, Any]]) -> None:
         """Adjust update_interval for morning publish alignment when smart polling is enabled."""

@@ -29,6 +29,7 @@ TO_REDACT = {
     "label",
     "longitude",
     "latitude",
+    "cost_statistic_id",
 }
 
 
@@ -40,12 +41,21 @@ def _summarize_meter_diagnostics(
         {k: v for k, v in attrs.items() if k != "quarter_hour_values"},
         TO_REDACT,
     )
+    raw_cost = entry_data.get("cost_summary")
+    redacted_cost = (
+        async_redact_data(dict(raw_cost), TO_REDACT)
+        if isinstance(raw_cost, dict)
+        else None
+    )
     short_suffix = zaehlpunkt[-4:] if len(zaehlpunkt) >= 4 else zaehlpunkt
-    return f"meter_{index}", {
+    summary_payload: dict[str, Any] = {
         "suffix": f"...{short_suffix}",
         "meter_reading": entry_data.get("meter_reading"),
         "attributes": redacted_attrs,
     }
+    if redacted_cost is not None:
+        summary_payload["cost_summary"] = redacted_cost
+    return f"meter_{index}", summary_payload
 
 
 async def async_get_config_entry_diagnostics(
@@ -69,11 +79,18 @@ async def async_get_config_entry_diagnostics(
 
     if coordinator is not None:
         interval = coordinator.update_interval
+        tariff_cfg = getattr(coordinator, "tariff_config", None)
+        cost_enabled = (
+            tariff_cfg.enabled
+            if isinstance(getattr(tariff_cfg, "enabled", None), bool)
+            else False
+        )
         payload["coordinator"] = {
             "last_update_success": coordinator.last_update_success,
             "smart_polling": coordinator.smart_polling,
             "scan_interval_hours": coordinator.scan_interval_hours,
             "expose_quarter_hour_values": coordinator.expose_quarter_hour_values,
+            "cost_tracking_enabled": cost_enabled,
             "update_interval_seconds": interval.total_seconds() if interval else None,
             "configured_meter_count": len(coordinator.zaehlpunkte_config),
         }

@@ -39,14 +39,24 @@
     }
   },
   "options": {
+    "error": {
+      "invalid_date": "Bitte ein gültiges Startdatum im Format JJJJ-MM-TT eingeben"
+    },
     "step": {
       "init": {
         "title": "Wiener Netze Smartmeter Optionen",
-        "description": "Smart-Polling für das morgendliche Veröffentlichungsfenster, Fallback-Intervall und 15-Minuten-Werte konfigurieren.",
+        "description": "Smart-Polling, 15-Minuten-Werte und gestaffeltes Stromkosten-Tracking konfigurieren.",
         "data": {
           "smart_polling": "Smart-Polling (an das morgendliche Wiener-Netze-Fenster angepasst)",
           "scan_interval_hours": "Fallback-Abfrageintervall (Stunden)",
-          "expose_quarter_hour_values": "Attribut für 15-Minuten-Werte bereitstellen"
+          "expose_quarter_hour_values": "Attribut für 15-Minuten-Werte bereitstellen",
+          "cost_tracking_enabled": "Stromkosten-Tracking aktivieren",
+          "cost_energy_price_discounted": "Arbeitspreis gesamt mit Rabatt (EUR/kWh, brutto)",
+          "cost_energy_price_standard": "Arbeitspreis gesamt ab Schwellwert (EUR/kWh, brutto)",
+          "cost_discount_threshold_kwh": "Jährliches Rabattkontingent (kWh/Kalenderjahr, 0 = Einheitspreis)",
+          "cost_monthly_base_fee": "Monatliche Grundgebühr gesamt (EUR/Monat, brutto)",
+          "cost_include_base_fee_in_statistics": "Anteilige Grundgebühr in Energie-Dashboard-Statistik einrechnen",
+          "cost_start_date": "Startdatum für Kostenberechnung (JJJJ-MM-TT)"
         }
       }
     }
@@ -64,6 +74,18 @@
       },
       "last_reading": {
         "name": "Letzte Ablesung"
+      },
+      "daily_cost": {
+        "name": "Tageskosten"
+      },
+      "current_electricity_price": {
+        "name": "Aktueller Strompreis"
+      },
+      "yearly_cost": {
+        "name": "Jahreskosten"
+      },
+      "monthly_cost_estimate": {
+        "name": "Monatskosten Schätzung"
       }
     },
     "binary_sensor": {
