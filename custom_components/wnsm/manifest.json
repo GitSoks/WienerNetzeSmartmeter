@@ -2,15 +2,16 @@
     "domain": "wnsm",
     "name": "WienerNetzeSmartmeter",
     "codeowners": [
-        "@DarwinsBuddy"
+        "@DarwinsBuddy",
+        "@GitSoks"
     ],
     "config_flow": true,
     "dependencies": [
         "recorder"
     ],
-    "documentation": "https://github.com/DarwinsBuddy/WienerNetzeSmartmeter",
-    "iot_class": "calculated",
-    "issue_tracker": "https://github.com/DarwinsBuddy/WienerNetzeSmartmeter/issues",
+    "documentation": "https://github.com/GitSoks/WienerNetzeSmartmeter",
+    "iot_class": "cloud_polling",
+    "issue_tracker": "https://github.com/GitSoks/WienerNetzeSmartmeter/issues",
     "requirements": [
         "lxml"
     ],

@@ -77,6 +77,8 @@ class Importer:
         self.unit_of_measurement = unit_of_measurement
         self.hass = hass
         self.async_smartmeter = async_smartmeter
+        self.last_bewegungsdaten: Optional[dict] = None
+        self.last_import_status: str = "unknown"
 
     def is_last_inserted_stat_valid(self, last_inserted_stat):
         return (
@@ -124,6 +126,8 @@ class Importer:
     async def async_import(self, zaehlpunkt_response: Optional[dict] = None):
         # Query the statistics database for the last value
         # It is crucial to use get_instance here!
+        self.last_bewegungsdaten = None
+        self.last_import_status = "unknown"
         last_inserted_stat = await get_instance(
             self.hass
         ).async_add_executor_job(
@@ -145,6 +149,7 @@ class Importer:
 
             if not self.async_smartmeter.is_active(zaehlpunkt):
                 _LOGGER.debug("Smartmeter %s is not active" % zaehlpunkt)
+                self.last_import_status = "inactive"
                 return
 
             if not self.is_last_inserted_stat_valid(last_inserted_stat):
@@ -154,9 +159,11 @@ class Importer:
             else:
                 start_off_point = self.prepare_start_off_point(last_inserted_stat)
                 if start_off_point is None:
+                    self.last_import_status = "skipped_recent"
                     return
                 start, _sum = start_off_point
                 _sum = await self._incremental_import_statistics(start, _sum)
+            self.last_import_status = "imported" if _sum is not None else "no_data"
 
             # XXX: Note that the state of this sensor must never be an integer value, such as 0!
             # If it is set to any number, home assistant will assume that a negative consumption
@@ -176,8 +183,10 @@ class Importer:
             )
             _LOGGER.debug("Last inserted stat: %s", last_inserted_stat)
         except TimeoutError as e:
+            self.last_import_status = "error"
             _LOGGER.warning("Error retrieving data from smart meter api - Timeout: %s" % e)
         except (RuntimeError, SmartmeterError) as e:
+            self.last_import_status = "error"
             error_response = getattr(e, "error_response", None)
             if error_response:
                 _LOGGER.warning("Error retrieving data from smart meter api - Error: %s; Response: %s", e, error_response)
@@ -227,13 +236,15 @@ class Importer:
         """
         daily = await self._fetch(start, end, ValueType.DAY)
         if daily.get('unitOfMeasurement') is None:
-            _LOGGER.warning("Unit of measurement is None! Aborting import...")
+            _LOGGER.warning("Unit of measurement is None during initial import! Aborting import...")
             return {}
         dates = _bucket(daily, start)
 
         quarter_hour = await self._fetch(start, end, ValueType.QUARTER_HOUR)
         if quarter_hour.get('unitOfMeasurement') is None:
+            self.last_bewegungsdaten = daily
             return dates
+        self.last_bewegungsdaten = quarter_hour
         return {**dates, **_bucket(quarter_hour, start)}
 
     async def _collect_dates(self, start: datetime, end: datetime, recover_quarter_hour: bool) -> dict:
@@ -243,8 +254,9 @@ class Importer:
         bewegungsdaten = await self._get_bewegungsdaten(start, end)
         _LOGGER.debug(f"Mapped historical data: {bewegungsdaten}")
         if bewegungsdaten['unitOfMeasurement'] is None:
-            _LOGGER.warning("Unit of measurement is None! Aborting import...")
+            _LOGGER.debug("No new bewegungsdaten available yet for %s (unitOfMeasurement is None)", self.zaehlpunkt)
             return {}
+        self.last_bewegungsdaten = bewegungsdaten
         return _bucket(bewegungsdaten, start)
 
     async def _import_statistics(self, start: datetime = None, end: datetime = None, total_usage: Decimal = Decimal(0),

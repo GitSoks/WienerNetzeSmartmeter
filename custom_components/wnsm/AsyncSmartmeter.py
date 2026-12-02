@@ -59,12 +59,12 @@ class AsyncSmartmeter:
             raise RuntimeError(f"Cannot access Zaehlpunkt {zaehlpunkt}")
         return zaehlpunkte
 
-    async def get_zaehlpunkt(self, zaehlpunkt: str) -> dict[str, str]:
-        """
-        asynchronously get and parse /zaehlpunkt response
-        Returns response already sanitized of the specified zaehlpunkt in ctor
-        """
-        contracts = await self.hass.async_add_executor_job(self.smartmeter.zaehlpunkte)
+    async def get_contracts(self) -> list[dict]:
+        """Asynchronously fetch all contracts/zaehlpunkte once."""
+        return await self.hass.async_add_executor_job(self.smartmeter.zaehlpunkte)
+
+    def select_zaehlpunkt(self, contracts: list[dict] | None, zaehlpunkt: str) -> dict[str, str]:
+        """Extract and sanitize the best matching zaehlpunkt from a contracts payload."""
         zaehlpunkte = self.contracts2zaehlpunkte(contracts, zaehlpunkt)
         zp = [z for z in zaehlpunkte if z.get("zaehlpunktnummer") == zaehlpunkt]
         if len(zp) == 0:
@@ -73,6 +73,14 @@ class AsyncSmartmeter:
         active_zp = [z for z in zp if z.get("isActive")]
         selected = active_zp[0] if active_zp else zp[-1]
         return translate_dict(selected, ATTRS_ZAEHLPUNKTE_CALL)
+
+    async def get_zaehlpunkt(self, zaehlpunkt: str) -> dict[str, str]:
+        """
+        asynchronously get and parse /zaehlpunkt response
+        Returns response already sanitized of the specified zaehlpunkt in ctor
+        """
+        contracts = await self.get_contracts()
+        return self.select_zaehlpunkt(contracts, zaehlpunkt)
 
     async def get_consumption(self, customer_id: str, zaehlpunkt: str, start_date: datetime):
         """Return 24h of hourly consumption starting from a date"""
@@ -108,10 +116,10 @@ class AsyncSmartmeter:
         _LOGGER.debug(f"Raw historical data: {response}")
         return translate_dict(response, ATTRS_HISTORIC_DATA)
 
-    async def get_latest_meter_reading_from_historic_data(
+    async def get_latest_meter_reading_details(
         self, zaehlpunkt: str, start_date: datetime, end_date: datetime
-    ) -> tuple[float | None, str | None]:
-        """Return latest (meter_reading_kwh, reading_timestamp) in [start_date, end_date]."""
+    ) -> dict[str, any]:
+        """Return latest meter reading value, timestamp, OBIS code, and estimated flag."""
         response = await self.hass.async_add_executor_job(
             self.smartmeter.historical_data,
             zaehlpunkt,
@@ -129,12 +137,27 @@ class AsyncSmartmeter:
             if isinstance(v, dict) and v.get("messwert") is not None
         ]
         if not valid_values:
-            return None, None
-        latest = max(valid_values, key=lambda v: v.get("zeitVon") or "")
+            return {"value": None, "reading_at": None, "obis_code": meter_readings.get("obisCode"), "estimated": None}
+        latest = max(valid_values, key=lambda v: (v.get("zeitVon") or "", v.get("zeitBis") or ""))
         unit = meter_readings.get("unitOfMeasurement")
         value = latest["messwert"] if unit == "KWH" else latest["messwert"] / 1000
         reading_ts = latest.get("zeitBis") or latest.get("zeitVon")
-        return value, reading_ts
+        estimated = latest.get("geschaetzt")
+        if estimated is None and "validiert" in latest:
+            estimated = not bool(latest["validiert"])
+        return {
+            "value": value,
+            "reading_at": reading_ts,
+            "obis_code": meter_readings.get("obisCode"),
+            "estimated": estimated,
+        }
+
+    async def get_latest_meter_reading_from_historic_data(
+        self, zaehlpunkt: str, start_date: datetime, end_date: datetime
+    ) -> tuple[float | None, str | None]:
+        """Return latest (meter_reading_kwh, reading_timestamp) in [start_date, end_date]."""
+        details = await self.get_latest_meter_reading_details(zaehlpunkt, start_date, end_date)
+        return details["value"], details["reading_at"]
 
     async def get_meter_reading_from_historic_data(self, zaehlpunkt: str, start_date: datetime, end_date: datetime) -> float | None:
         """Return latest meter reading in kWh from the given start date until end date."""

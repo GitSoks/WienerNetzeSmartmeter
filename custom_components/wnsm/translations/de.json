@@ -1,0 +1,59 @@
+{
+  "config": {
+    "error": {
+      "auth": "Benutzername oder Passwort ungültig",
+      "connection_error": "Verbindung zur Wiener Netze API fehlgeschlagen",
+      "unknown": "Unerwarteter Fehler"
+    },
+    "abort": {
+      "already_configured": "Konto ist bereits eingerichtet",
+      "reauth_successful": "Erneute Authentifizierung erfolgreich"
+    },
+    "flow_title": "Wiener Netze Smartmeter",
+    "step": {
+      "user": {
+        "title": "Wiener Netze Smartmeter Anmeldung",
+        "description": "Geben Sie Ihre Wiener Netze Smartmeter Zugangsdaten ein",
+        "data": {
+          "username": "Benutzername",
+          "password": "Passwort"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Wiener Netze Smartmeter neu anmelden",
+        "description": "Ihre Zugangsdaten sind abgelaufen oder wurden geändert. Bitte melden Sie sich erneut an.",
+        "data": {
+          "username": "Benutzername",
+          "password": "Passwort"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Wiener Netze Smartmeter Optionen",
+        "description": "Abfrageintervall und Bereitstellung der 15-Minuten-Werte konfigurieren.",
+        "data": {
+          "scan_interval_hours": "Abfrageintervall (Stunden)",
+          "expose_quarter_hour_values": "Attribut für 15-Minuten-Werte bereitstellen"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "daily_consumption": {
+        "name": "Tagesverbrauch"
+      },
+      "last_reading": {
+        "name": "Letzte Ablesung"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Daten aktualisieren"
+      }
+    }
+  }
+}

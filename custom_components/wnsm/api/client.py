@@ -44,12 +44,14 @@ class Smartmeter:
         self._access_token_expiration = None
         self._refresh_token_expiration = None
         self._api_gateway_b2b_token = None
-        
+        self._contracts_cache = None
+        self._contracts_cache_expires = None
+
         self._code_verifier = None
         if input_code_verifier is not None:
             if self.is_valid_code_verifier(input_code_verifier):
                 self._code_verifier = input_code_verifier
-        
+
         self._code_challenge = None
         self._local_login_args = None
 
@@ -61,6 +63,8 @@ class Smartmeter:
         self._access_token_expiration = None
         self._refresh_token_expiration = None
         self._api_gateway_b2b_token = None
+        self._contracts_cache = None
+        self._contracts_cache_expires = None
         self._code_verifier = None
         self._code_challenge = None
         self._local_login_args = None
@@ -186,14 +190,18 @@ class Smartmeter:
         code = fragment_dict["code"]
         return code
 
-    def load_tokens(self, code):
-        """
-        Provided the totp code loads access and refresh token
-        """
+    def is_refresh_token_valid(self):
+        return (
+            self._refresh_token is not None
+            and self._refresh_token_expiration is not None
+            and datetime.now() < self._refresh_token_expiration
+        )
+
+    def _post_token_request(self, payload: dict[str, Any]):
         try:
             result = self.session.post(
                 const.AUTH_URL + "token",
-                data=const.build_access_token_args(code=code , code_verifier=self._code_verifier),
+                data=payload,
                 timeout=60.0,
             )
         except Exception as exception:
@@ -217,29 +225,62 @@ class Smartmeter:
             )
         return tokens
 
+    def load_tokens(self, code):
+        """
+        Provided the totp code loads access and refresh token
+        """
+        return self._post_token_request(
+            const.build_access_token_args(code=code, code_verifier=self._code_verifier)
+        )
+
+    def refresh_tokens(self):
+        """Refresh access and refresh tokens using the current refresh_token."""
+        if not self.is_refresh_token_valid():
+            raise SmartmeterConnectionError("Refresh token is missing or expired")
+        return self._post_token_request(
+            {
+                "grant_type": "refresh_token",
+                "client_id": "wn-smartmeter",
+                "refresh_token": self._refresh_token,
+            }
+        )
+
+    def _store_tokens(self, tokens: dict[str, Any], refresh_api_keys: bool = True) -> None:
+        self._access_token = tokens["access_token"]
+        if tokens.get("refresh_token"):
+            self._refresh_token = tokens["refresh_token"]
+        now = datetime.now()
+        self._access_token_expiration = now + timedelta(seconds=tokens["expires_in"])
+        refresh_expires = tokens.get("refresh_expires_in", tokens["expires_in"])
+        self._refresh_token_expiration = now + timedelta(seconds=refresh_expires)
+
+        logger.debug("Access Token valid until %s" % self._access_token_expiration)
+
+        if refresh_api_keys or not self._api_gateway_token or not self._api_gateway_b2b_token:
+            self._api_gateway_token, self._api_gateway_b2b_token = self._get_api_key(
+                self._access_token
+            )
+
     def login(self):
         """
         login with credentials specified in ctor
         """
+        if self.is_logged_in():
+            return self
+        if self.is_login_expired() and self.is_refresh_token_valid():
+            try:
+                tokens = self.refresh_tokens()
+                self._store_tokens(tokens, refresh_api_keys=False)
+                return self
+            except (SmartmeterConnectionError, SmartmeterLoginError, KeyError) as exc:
+                logger.debug("Token refresh failed, falling back to full login: %s", exc)
         if self.is_login_expired():
             self.reset()
         if not self.is_logged_in():
             url = self.load_login_page()
             code = self.credentials_login(url)
             tokens = self.load_tokens(code)
-            self._access_token = tokens["access_token"]
-            self._refresh_token = tokens["refresh_token"]
-            now = datetime.now()
-            self._access_token_expiration = now + timedelta(seconds=tokens["expires_in"])
-            self._refresh_token_expiration = now + timedelta(
-                seconds=tokens["refresh_expires_in"]
-            )
-
-            logger.debug("Access Token valid until %s" % self._access_token_expiration)
-
-            self._api_gateway_token, self._api_gateway_b2b_token = self._get_api_key(
-                self._access_token
-            )
+            self._store_tokens(tokens, refresh_api_keys=True)
         return self
 
     def _access_valid_or_raise(self):
@@ -364,8 +405,17 @@ class Smartmeter:
             return response
         return self._parse_api_response(response, url, data)
 
+    def _cached_or_fetch_zaehlpunkte(self):
+        if (
+            self._contracts_cache is not None
+            and self._contracts_cache_expires is not None
+            and datetime.now() < self._contracts_cache_expires
+        ):
+            return self._contracts_cache
+        return self.zaehlpunkte()
+
     def get_zaehlpunkt(self, zaehlpunkt: str = None) -> tuple[str, str, str]:
-        contracts = self.zaehlpunkte()
+        contracts = self._cached_or_fetch_zaehlpunkte()
         if not contracts or not isinstance(contracts, list):
             raise SmartmeterQueryError("No contracts found in zaehlpunkte response.")
         if zaehlpunkt is None:
@@ -401,7 +451,10 @@ class Smartmeter:
 
     def zaehlpunkte(self):
         """Returns zaehlpunkte for currently logged in user."""
-        return self._call_api("zaehlpunkte")
+        result = self._call_api("zaehlpunkte")
+        self._contracts_cache = result
+        self._contracts_cache_expires = datetime.now() + timedelta(seconds=60)
+        return result
 
     def consumptions(self):
         """Returns response from 'consumptions' endpoint."""

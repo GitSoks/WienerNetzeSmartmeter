@@ -1,15 +1,51 @@
-"""Regression tests for fork bug fixes and 15-minute/daily enrichment."""
+"""Regression and feature tests for fork bug fixes and all 8 improvements."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
+import logging
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import UpdateFailed
 import pytest
 import requests
+import voluptuous as vol
 
 import wnsm
+import wnsm.button as wnsm_button_platform
+from wnsm.config_flow import (
+    WienerNetzeSmartMeterCustomConfigFlow,
+    WNSMOptionsFlow,
+)
+from wnsm.const import (
+    CONF_EXPOSE_QUARTER_HOUR_VALUES,
+    CONF_SCAN_INTERVAL_HOURS,
+    CONF_ZAEHLPUNKTE,
+    DOMAIN,
+    PLATFORMS,
+)
+from wnsm.coordinator import (
+    WNSMDataUpdateCoordinator,
+    extract_recent_consumption_attrs,
+)
+from wnsm.importer import Importer, _bucket_by_hour
 import wnsm.sensor as wnsm_sensor_platform
+from wnsm.wnsm_sensor import (
+    WNSMDailyConsumptionSensor,
+    WNSMLastReadingSensor,
+    WNSMSensor,
+)
+from wnsm.AsyncSmartmeter import AsyncSmartmeter
+from wnsm.api import Smartmeter
+from wnsm.api.constants import AnlagenType, AUTH_URL, ValueType
+from wnsm.api.errors import (
+    SmartmeterConnectionError,
+    SmartmeterLoginError,
+    SmartmeterQueryError,
+)
 from it import (
     ACCESS_TOKEN,
     API_URL_ALT,
@@ -17,47 +53,75 @@ from it import (
     B2C_API_KEY,
     disabled,
     enabled,
-    expect_bewegungsdaten,
     expect_login,
     smartmeter,
     zaehlpunkt,
 )
-from wnsm.AsyncSmartmeter import AsyncSmartmeter
-from wnsm.api.constants import AnlagenType, ValueType
-from wnsm.api.errors import SmartmeterConnectionError, SmartmeterQueryError
-from wnsm.const import DOMAIN
-from wnsm.importer import Importer, _bucket_by_hour
-from wnsm.wnsm_sensor import WNSMSensor
+
+
+def _mock_hass() -> MagicMock:
+    hass = MagicMock()
+
+    async def run_job(fn, *args):
+        return fn(*args)
+
+    hass.async_add_executor_job = AsyncMock(side_effect=run_job)
+    return hass
 
 
 def test_domain_constants_consistent():
     assert wnsm.DOMAIN == DOMAIN == "wnsm"
     assert wnsm_sensor_platform.DOMAIN == DOMAIN == "wnsm"
+    assert PLATFORMS == ["sensor", "button"]
 
 
 @pytest.mark.asyncio
-async def test_async_unload_entry_cleans_hass_data():
+async def test_async_setup_and_unload_entry_lifecycle():
     hass = MagicMock()
-    hass.data = {DOMAIN: {"entry-1": {"username": "u"}}}
+    hass.data = {}
     hass.config_entries = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+
     entry = MagicMock()
     entry.entry_id = "entry-1"
+    entry.data = {"username": "u", "password": "p", CONF_ZAEHLPUNKTE: []}
+    entry.options = {}
+    entry.async_on_unload = MagicMock()
+    entry.add_update_listener = MagicMock(return_value="unsub")
+
+    with patch("wnsm.WNSMDataUpdateCoordinator") as coord_cls:
+        coord = coord_cls.return_value
+        coord.async_config_entry_first_refresh = AsyncMock()
+
+        ok = await wnsm.async_setup_entry(hass, entry)
+
+        assert ok is True
+        coord.async_config_entry_first_refresh.assert_awaited_once()
+        assert entry.runtime_data is coord
+        assert hass.data[DOMAIN]["entry-1"] is coord
+        entry.async_on_unload.assert_called_once_with("unsub")
+        hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
+            entry, ["sensor", "button"]
+        )
 
     result = await wnsm.async_unload_entry(hass, entry)
-
     assert result is True
     assert "entry-1" not in hass.data[DOMAIN]
-    hass.config_entries.async_unload_platforms.assert_awaited_once_with(entry, ["sensor"])
+    hass.config_entries.async_unload_platforms.assert_awaited_once_with(
+        entry, ["sensor", "button"]
+    )
 
 
-def test_enum_from_str_guards_none():
+def test_enum_from_str_guards_none_and_supports_feed_in():
     with pytest.raises(NotImplementedError):
         ValueType.from_str(None)
     with pytest.raises(NotImplementedError):
         AnlagenType.from_str(None)
     assert ValueType.from_str("quarter_hour") == ValueType.QUARTER_HOUR
     assert AnlagenType.from_str("BEZUG") == AnlagenType.FEEDING
+    assert AnlagenType.from_str("EINSPEISER") == AnlagenType.FEEDING
+    assert AnlagenType.from_str("EINSPEISUNG") == AnlagenType.FEEDING
     assert AnlagenType.from_str("TAGSTROM") == AnlagenType.CONSUMING
 
 
@@ -96,11 +160,91 @@ def test_call_api_wraps_request_exception(requests_mock):
 
 
 @pytest.mark.usefixtures("requests_mock")
+def test_token_refresh_reuses_refresh_token_and_falls_back_on_error(requests_mock):
+    expect_login(requests_mock)
+    sm = smartmeter().login()
+    assert sm._refresh_token is not None
+
+    # Expire access token while refresh token remains valid
+    sm._access_token_expiration = datetime.now() - timedelta(seconds=10)
+    sm._refresh_token_expiration = datetime.now() + timedelta(minutes=30)
+
+    refresh_mock = requests_mock.post(
+        AUTH_URL + "token",
+        additional_matcher=lambda req: "grant_type=refresh_token" in (req.text or ""),
+        json={
+            "token_type": "Bearer",
+            "access_token": "refreshed-access-token",
+            "refresh_token": "refreshed-refresh-token",
+            "expires_in": 300,
+            "refresh_expires_in": 1800,
+        },
+    )
+    sm.login()
+    assert refresh_mock.call_count == 1
+    assert sm._access_token == "refreshed-access-token"
+    assert sm._refresh_token == "refreshed-refresh-token"
+
+    # When refresh fails (e.g. session revoked), login resets and runs full auth flow
+    from importlib.resources import files
+    import re
+
+    sm._access_token_expiration = datetime.now() - timedelta(seconds=10)
+    sm._refresh_token_expiration = datetime.now() + timedelta(minutes=30)
+    requests_mock.get(
+        re.compile(r"^" + re.escape(AUTH_URL + "auth")),
+        text=files("test_resources").joinpath("auth.html").read_text(),
+    )
+    requests_mock.post(
+        AUTH_URL + "token",
+        additional_matcher=lambda req: "grant_type=refresh_token" in (req.text or ""),
+        status_code=400,
+        text="invalid_grant",
+    )
+    requests_mock.post(
+        AUTH_URL + "token",
+        additional_matcher=lambda req: "grant_type=authorization_code" in (req.text or ""),
+        json={
+            "token_type": "Bearer",
+            "access_token": ACCESS_TOKEN,
+            "refresh_token": "new-rt",
+            "expires_in": 300,
+            "refresh_expires_in": 1800,
+        },
+    )
+    sm.login()
+    assert sm.is_logged_in() is True
+    assert sm._refresh_token == "new-rt"
+
+
+@pytest.mark.usefixtures("requests_mock")
+def test_contracts_cache_avoids_duplicate_zaehlpunkte_requests(requests_mock):
+    from urllib import parse
+
+    z = enabled(deepcopy(zaehlpunkt()))
+    zpn = z["zaehlpunktnummer"]
+    expect_login(requests_mock)
+    zp_mock = requests_mock.get(
+        parse.urljoin(API_URL_B2C, "zaehlpunkte"),
+        json=[{"geschaeftspartner": "1234567890", "zaehlpunkte": [z]}],
+    )
+
+    sm = smartmeter().login()
+    contracts = sm.zaehlpunkte()
+    assert len(contracts) == 1
+    cid, resolved_zp, _ = sm.get_zaehlpunkt(zpn)
+    cid2, resolved_zp2, _ = sm.get_zaehlpunkt(zpn)
+    assert cid == cid2 == "1234567890"
+    assert resolved_zp == resolved_zp2 == zpn
+    assert zp_mock.call_count == 1
+
+
+@pytest.mark.usefixtures("requests_mock")
 def test_bewegungsdaten_converts_aware_non_utc_datetimes(requests_mock):
     from urllib import parse
 
     z = enabled(deepcopy(zaehlpunkt()))
-    zpn = z["zaehlpunkte"][0]["zaehlpunktnummer"] if "zaehlpunkte" in z else z["zaehlpunktnummer"]
+    zpn = z["zaehlpunktnummer"]
     expect_login(requests_mock)
     requests_mock.get(
         parse.urljoin(API_URL_B2C, "zaehlpunkte"),
@@ -110,7 +254,7 @@ def test_bewegungsdaten_converts_aware_non_utc_datetimes(requests_mock):
 
     vienna = ZoneInfo("Europe/Vienna")
     aware_from = datetime(2024, 1, 2, 0, 0, tzinfo=vienna)  # 2024-01-01T23:00Z
-    aware_to = datetime(2024, 1, 3, 0, 0, tzinfo=vienna)    # 2024-01-02T23:00Z
+    aware_to = datetime(2024, 1, 3, 0, 0, tzinfo=vienna)  # 2024-01-02T23:00Z
     utc_from = aware_from.astimezone(timezone.utc)
     utc_to = aware_to.astimezone(timezone.utc)
 
@@ -151,12 +295,7 @@ def test_get_zaehlpunkt_missing_raises_query_error(requests_mock):
 
 @pytest.mark.asyncio
 async def test_async_smartmeter_get_zaehlpunkt_prefers_active_contract():
-    hass = MagicMock()
-
-    async def run_job(fn, *args):
-        return fn(*args)
-
-    hass.async_add_executor_job = AsyncMock(side_effect=run_job)
+    hass = _mock_hass()
     expired = disabled(deepcopy(zaehlpunkt()))
     active = enabled(deepcopy(zaehlpunkt()))
     zpn = active["zaehlpunktnummer"]
@@ -184,27 +323,24 @@ def test_async_smartmeter_is_active_requires_both_flags():
 
 
 @pytest.mark.asyncio
-async def test_async_smartmeter_returns_latest_meter_reading_not_oldest():
-    hass = MagicMock()
-
-    async def run_job(fn, *args):
-        return fn(*args)
-
-    hass.async_add_executor_job = AsyncMock(side_effect=run_job)
+async def test_async_smartmeter_returns_latest_meter_reading_and_metadata():
+    hass = _mock_hass()
     sm = MagicMock()
     sm.historical_data.return_value = {
-        "obisCode": "1-1:1.8.0",
+        "obisCode": "1-1:2.8.0",
         "einheit": "WH",
         "messwerte": [
             {
                 "messwert": 16310437,
                 "zeitVon": "2026-11-28T23:00:00Z",
                 "zeitBis": "2026-11-29T23:00:00Z",
+                "validiert": True,
             },
             {
                 "messwert": 16314770,
                 "zeitVon": "2026-11-29T23:00:00Z",
                 "zeitBis": "2026-11-30T23:00:00Z",
+                "validiert": False,
             },
             {
                 "messwert": None,
@@ -215,24 +351,20 @@ async def test_async_smartmeter_returns_latest_meter_reading_not_oldest():
     }
 
     asm = AsyncSmartmeter(hass, sm)
-    value, ts = await asm.get_latest_meter_reading_from_historic_data(
+    details = await asm.get_latest_meter_reading_details(
         "AT001000000000000000100001111111111",
         datetime(2026, 11, 28),
         datetime(2026, 12, 2),
     )
-
-    assert value == 16314.77
-    assert ts == "2026-11-30T23:00:00Z"
+    assert details["value"] == 16314.77
+    assert details["reading_at"] == "2026-11-30T23:00:00Z"
+    assert details["obis_code"] == "1-1:2.8.0"
+    assert details["estimated"] is True
 
 
 @pytest.mark.asyncio
 async def test_async_smartmeter_respects_kwh_unit_for_meter_reading():
-    hass = MagicMock()
-
-    async def run_job(fn, *args):
-        return fn(*args)
-
-    hass.async_add_executor_job = AsyncMock(side_effect=run_job)
+    hass = _mock_hass()
     sm = MagicMock()
     sm.historical_data.return_value = {
         "obisCode": "1-1:1.8.0",
@@ -266,7 +398,7 @@ def test_bucket_by_hour_avoids_float_noise_and_normalizes_seconds():
 
 
 @pytest.mark.asyncio
-async def test_import_statistics_imports_zero_consumption_hours():
+async def test_import_statistics_imports_zero_consumption_hours_and_quiet_incremental_none(caplog):
     start = datetime(2024, 1, 1, tzinfo=timezone.utc)
     end = datetime(2024, 1, 2, tzinfo=timezone.utc)
     importer = Importer(
@@ -285,13 +417,74 @@ async def test_import_statistics_imports_zero_consumption_hours():
         total = await importer._import_statistics(start=start, end=end, total_usage=Decimal("5.0"))
 
     assert total == Decimal("5.0")
+    assert isinstance(importer.last_bewegungsdaten, dict)
     write.assert_called_once()
+
+    # Incremental None unitOfMeasurement must log debug, never WARNING
+    importer.async_smartmeter.get_bewegungsdaten.return_value = {
+        "unitOfMeasurement": None,
+        "values": [],
+    }
+    with caplog.at_level(logging.WARNING, logger="wnsm.importer"):
+        res = await importer._import_statistics(start=start, end=end, total_usage=Decimal("5.0"))
+    assert res is None
+    assert not caplog.records
+
+
+def test_extract_recent_consumption_dst_complete_day_verification():
+    vienna = ZoneInfo("Europe/Vienna")
+
+    def build_slots(start_local: datetime, count: int, kwh_each: float = 0.1) -> list[dict]:
+        start_utc = start_local.astimezone(timezone.utc)
+        return [
+            {
+                "zeitpunktVon": (start_utc + timedelta(minutes=15 * i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "wert": kwh_each,
+            }
+            for i in range(count)
+        ]
+
+    # Spring-forward DST in Vienna (2026-03-29 has 92 QH slots) + partial next day (10 slots)
+    values = build_slots(datetime(2026, 3, 29, 0, 0, tzinfo=vienna), 92, 0.1)
+    values += build_slots(datetime(2026, 3, 30, 0, 0, tzinfo=vienna), 10, 0.2)
+    payload = {"granularity": "QH", "unitOfMeasurement": "KWH", "values": values}
+
+    with patch("wnsm.coordinator.dt_util.get_default_time_zone", return_value=vienna):
+        attrs = extract_recent_consumption_attrs(payload, expose_quarter_hour_values=True)
+
+    assert attrs["daily_consumption_date"] == "2026-03-29"
+    assert attrs["daily_consumption_complete"] is True
+    assert attrs["quarter_hour_count"] == 92
+    assert attrs["daily_consumption"] == 9.2
+    assert len(attrs["quarter_hour_values"]) == 92
+
+    # Fall-back DST in Vienna (2026-10-25 requires 100 slots): 96 slots -> incomplete; 100 -> complete
+    incomplete_fallback = {
+        "granularity": "QH",
+        "unitOfMeasurement": "KWH",
+        "values": build_slots(datetime(2026, 10, 25, 0, 0, tzinfo=vienna), 96, 0.1),
+    }
+    complete_fallback = {
+        "granularity": "QH",
+        "unitOfMeasurement": "KWH",
+        "values": build_slots(datetime(2026, 10, 25, 0, 0, tzinfo=vienna), 100, 0.1),
+    }
+    with patch("wnsm.coordinator.dt_util.get_default_time_zone", return_value=vienna):
+        res_inc = extract_recent_consumption_attrs(incomplete_fallback, expose_quarter_hour_values=False)
+        res_cmp = extract_recent_consumption_attrs(complete_fallback, expose_quarter_hour_values=False)
+
+    assert res_inc["daily_consumption_complete"] is False
+    assert "quarter_hour_values" not in res_inc
+    assert res_cmp["daily_consumption_complete"] is True
+    assert res_cmp["quarter_hour_count"] == 100
+    assert res_cmp["daily_consumption"] == 10.0
 
 
 def test_wnsm_sensor_initial_state_and_granularity_none():
     sensor = WNSMSensor("user", "pass", "AT001000000000000000100001111111111")
     assert sensor.native_value is None
     assert sensor.get_state is None
+    assert WNSMSensor._unrecorded_attributes == frozenset({"quarter_hour_values"})
 
     sensor._attr_extra_state_attributes = {"granularity": None}
     assert sensor.granularity() == ValueType.QUARTER_HOUR
@@ -311,8 +504,13 @@ async def test_wnsm_sensor_async_update_keeps_latest_reading_and_exposes_qh_valu
         return_value={"active": True, "smartMeterReady": True, "granularity": "QUARTER_HOUR"}
     )
     mock_asm.is_active.return_value = True
-    mock_asm.get_latest_meter_reading_from_historic_data = AsyncMock(
-        return_value=(16314.77, "2026-11-30T23:00:00Z")
+    mock_asm.get_latest_meter_reading_details = AsyncMock(
+        return_value={
+            "value": 16314.77,
+            "reading_at": "2026-11-30T23:00:00Z",
+            "obis_code": "1-1:1.8.0",
+            "estimated": False,
+        }
     )
     mock_asm.get_bewegungsdaten = AsyncMock(
         return_value={
@@ -331,13 +529,17 @@ async def test_wnsm_sensor_async_update_keeps_latest_reading_and_exposes_qh_valu
         patch("wnsm.wnsm_sensor.Importer") as mock_importer_cls,
     ):
         mock_importer = mock_importer_cls.return_value
+        mock_importer.last_bewegungsdaten = None
         mock_importer.async_import = AsyncMock()
 
         await sensor.async_update()
 
         assert sensor.available is True
         assert sensor.native_value == 16314.77
+        assert sensor.icon == "mdi:flash"
         assert sensor.extra_state_attributes["last_reading_at"] == "2026-11-30T23:00:00Z"
+        assert sensor.extra_state_attributes["reading_estimated"] is False
+        assert sensor.extra_state_attributes["obis_code"] == "1-1:1.8.0"
         assert sensor.extra_state_attributes["daily_consumption"] == 0.375
         assert len(sensor.extra_state_attributes["quarter_hour_values"]) == 2
         assert "last_updated" in sensor.extra_state_attributes
@@ -346,7 +548,9 @@ async def test_wnsm_sensor_async_update_keeps_latest_reading_and_exposes_qh_valu
         )
 
         # Transient empty reading on next poll must not overwrite native_value with None
-        mock_asm.get_latest_meter_reading_from_historic_data = AsyncMock(return_value=(None, None))
+        mock_asm.get_latest_meter_reading_details = AsyncMock(
+            return_value={"value": None, "reading_at": None, "obis_code": None, "estimated": None}
+        )
         mock_asm.get_bewegungsdaten = AsyncMock(side_effect=SmartmeterQueryError("temporary"))
         await sensor.async_update()
 
@@ -354,3 +558,286 @@ async def test_wnsm_sensor_async_update_keeps_latest_reading_and_exposes_qh_valu
         assert sensor.native_value == 16314.77
         assert sensor.extra_state_attributes["last_reading_at"] == "2026-11-30T23:00:00Z"
         assert sensor.extra_state_attributes["daily_consumption"] == 0.375
+
+
+@pytest.mark.asyncio
+async def test_coordinator_deduplicates_calls_shares_device_info_and_handles_entities():
+    hass = MagicMock()
+    hass.loop = None
+    zp1 = "AT001000000000000000100001111111111"
+    zp2 = "AT0010000000000000001000099999999"
+
+    entry = MagicMock()
+    entry.entry_id = "entry-1"
+    entry.data = {
+        "username": "user@example.com",
+        "password": "secret",
+        CONF_ZAEHLPUNKTE: [
+            {"zaehlpunktnummer": zp1},
+            {"zaehlpunktnummer": zp2},
+        ],
+    }
+    entry.options = {CONF_SCAN_INTERVAL_HOURS: 12, CONF_EXPOSE_QUARTER_HOUR_VALUES: True}
+
+    with patch("wnsm.coordinator.Smartmeter"):
+        coord = WNSMDataUpdateCoordinator(hass, entry)
+
+    assert coord.update_interval == timedelta(hours=12)
+    coord.async_smartmeter = MagicMock()
+    coord.async_smartmeter.login = AsyncMock()
+    coord.async_smartmeter.get_contracts = AsyncMock(return_value=[{"contracts": "once"}])
+    coord.async_smartmeter.select_zaehlpunkt = MagicMock(
+        side_effect=[
+            {"zaehlpunktnummer": zp1, "type": "TAGSTROM", "equipmentNumber": "EQ1", "granularity": "QUARTER_HOUR"},
+            {"zaehlpunktnummer": zp2, "type": "EINSPEISER", "equipmentNumber": "EQ2", "granularity": "QUARTER_HOUR"},
+        ]
+    )
+    coord.async_smartmeter.is_active.return_value = True
+    coord.async_smartmeter.get_latest_meter_reading_details = AsyncMock(
+        side_effect=[
+            {"value": 100.5, "reading_at": "2026-12-01T23:00:00Z", "obis_code": "1-1:1.8.0", "estimated": False},
+            {"value": 55.2, "reading_at": "2026-12-01T23:00:00Z", "obis_code": "1-1:2.8.0", "estimated": True},
+        ]
+    )
+    coord.async_smartmeter.get_bewegungsdaten = AsyncMock()
+
+    qh_payload = {
+        "granularity": "QH",
+        "unitOfMeasurement": "KWH",
+        "values": [
+            {"zeitpunktVon": "2026-12-01T00:00:00Z", "wert": 0.5, "geschaetzt": False},
+        ],
+    }
+
+    with patch("wnsm.coordinator.Importer") as importer_cls:
+        imp = importer_cls.return_value
+        imp.async_import = AsyncMock()
+        imp.last_bewegungsdaten = qh_payload
+        imp.last_import_status = "imported"
+
+        data = await coord._async_update_data()
+
+    # Logged in once and contracts fetched once for both meters; QH payload reused without duplicate get_bewegungsdaten
+    coord.async_smartmeter.login.assert_awaited_once()
+    coord.async_smartmeter.get_contracts.assert_awaited_once()
+    coord.async_smartmeter.get_bewegungsdaten.assert_not_awaited()
+
+    coord.data = data
+    coord.last_update_success = True
+
+    main_1 = WNSMSensor(coordinator=coord, zaehlpunkt=zp1)
+    daily_1 = WNSMDailyConsumptionSensor(coord, zp1)
+    last_1 = WNSMLastReadingSensor(coord, zp1)
+    btn_1 = wnsm_button_platform.WNSMRefreshButton(coord, zp1)
+
+    main_2 = WNSMSensor(coordinator=coord, zaehlpunkt=zp2)
+    daily_2 = WNSMDailyConsumptionSensor(coord, zp2)
+
+    assert main_1.native_value == 100.5
+    assert main_1.icon == "mdi:flash"
+    assert main_2.icon == "mdi:solar-power"
+    assert daily_1.native_value == 0.5
+    assert daily_1.icon == "mdi:calendar-today"
+    assert daily_2.icon == "mdi:solar-power"
+    assert last_1.native_value == datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+    assert last_1.extra_state_attributes == {"reading_estimated": False, "obis_code": "1-1:1.8.0"}
+
+    # Shared DeviceInfo identifier across all 4 entities for zp1
+    assert main_1.device_info["identifiers"] == {(DOMAIN, zp1)}
+    assert daily_1.device_info["identifiers"] == {(DOMAIN, zp1)}
+    assert last_1.device_info["identifiers"] == {(DOMAIN, zp1)}
+    assert btn_1.device_info["identifiers"] == {(DOMAIN, zp1)}
+
+    coord.async_request_refresh = AsyncMock()
+    await btn_1.async_press()
+    coord.async_request_refresh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_auth_and_update_error_translations():
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-1"
+    entry.data = {"username": "u", "password": "p", CONF_ZAEHLPUNKTE: []}
+    entry.options = {}
+
+    with patch("wnsm.coordinator.Smartmeter"):
+        coord = WNSMDataUpdateCoordinator(hass, entry)
+
+    coord.async_smartmeter = MagicMock()
+    coord.async_smartmeter.login = AsyncMock(side_effect=SmartmeterLoginError("bad creds"))
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coord._async_update_data()
+    coord.smartmeter.reset.assert_called()
+
+    coord.smartmeter.reset.reset_mock()
+    coord.async_smartmeter.login = AsyncMock(
+        side_effect=SmartmeterQueryError("Unauthorized", code=401)
+    )
+    with pytest.raises(UpdateFailed):
+        await coord._async_update_data()
+    coord.smartmeter.reset.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_config_flow_reauth_and_options_flow():
+    flow = WienerNetzeSmartMeterCustomConfigFlow()
+    flow.hass = _mock_hass()
+
+    # Connection error maps to connection_error
+    with patch.object(flow, "validate_auth", side_effect=SmartmeterConnectionError("timeout")):
+        res = await flow.async_step_user({"username": "u", "password": "p"})
+    assert res["type"] == "form"
+    assert res["errors"]["base"] == "connection_error"
+
+    # Login error maps to auth
+    with patch.object(flow, "validate_auth", side_effect=SmartmeterLoginError("bad")):
+        res = await flow.async_step_user({"username": "u", "password": "p"})
+    assert res["errors"]["base"] == "auth"
+
+    # Reauth confirms & reloads existing entry
+    reauth_entry = MagicMock()
+    reauth_entry.data = {"username": "old@example.com", "password": "old"}
+    flow._get_reauth_entry = MagicMock(return_value=reauth_entry)
+    flow.async_update_reload_and_abort = MagicMock(return_value={"type": "abort", "reason": "reauth_successful"})
+
+    with patch.object(
+        flow,
+        "validate_auth",
+        return_value=[{"zaehlpunktnummer": "AT001", "isActive": True}],
+    ):
+        reauth_res = await flow.async_step_reauth_confirm(
+            {"username": "new@example.com", "password": "new"}
+        )
+    assert reauth_res["reason"] == "reauth_successful"
+    flow.async_update_reload_and_abort.assert_called_once()
+
+    # Options flow validation & persistence
+    options_flow = WNSMOptionsFlow()
+    options_entry = MagicMock()
+    options_entry.options = {CONF_SCAN_INTERVAL_HOURS: 6, CONF_EXPOSE_QUARTER_HOUR_VALUES: True}
+    with patch.object(WNSMOptionsFlow, "config_entry", options_entry):
+        form = await options_flow.async_step_init()
+        assert form["step_id"] == "init"
+        with pytest.raises(vol.Invalid):
+            form["data_schema"]({CONF_SCAN_INTERVAL_HOURS: 48, CONF_EXPOSE_QUARTER_HOUR_VALUES: True})
+        saved = await options_flow.async_step_init(
+            {CONF_SCAN_INTERVAL_HOURS: 12, CONF_EXPOSE_QUARTER_HOUR_VALUES: False}
+        )
+    assert saved["type"] == "create_entry"
+    assert saved["data"] == {
+        CONF_SCAN_INTERVAL_HOURS: 12,
+        CONF_EXPOSE_QUARTER_HOUR_VALUES: False,
+    }
+
+
+def test_manifest_translations_and_removed_statistics_sensor():
+    component_dir = Path(__file__).resolve().parents[2] / "custom_components" / "wnsm"
+    assert not (component_dir / "statistics_sensor.py").exists()
+
+    manifest = json.loads((component_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["iot_class"] == "cloud_polling"
+    assert "GitSoks/WienerNetzeSmartmeter" in manifest["documentation"]
+    assert "GitSoks/WienerNetzeSmartmeter" in manifest["issue_tracker"]
+    keys = list(manifest.keys())
+    assert keys[:2] == ["domain", "name"]
+    assert keys[2:] == sorted(keys[2:])
+
+    strings = json.loads((component_dir / "strings.json").read_text(encoding="utf-8"))
+    en = json.loads((component_dir / "translations" / "en.json").read_text(encoding="utf-8"))
+    de = json.loads((component_dir / "translations" / "de.json").read_text(encoding="utf-8"))
+    assert strings == en
+    assert set(de["config"]["step"].keys()) == set(strings["config"]["step"].keys())
+    assert set(de["options"]["step"]["init"]["data"].keys()) == set(
+        strings["options"]["step"]["init"]["data"].keys()
+    )
+    assert set(de["entity"].keys()) == set(strings["entity"].keys())
+
+
+@pytest.mark.asyncio
+async def test_sensor_and_button_async_setup_entry_register_expected_entities():
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-1"
+    coord = MagicMock()
+    coord.zaehlpunkte_config = [{"zaehlpunktnummer": "AT001"}, {"zaehlpunktnummer": "AT002"}]
+    entry.runtime_data = coord
+
+    added_sensors = []
+    added_buttons = []
+    await wnsm_sensor_platform.async_setup_entry(hass, entry, added_sensors.extend)
+    await wnsm_button_platform.async_setup_entry(hass, entry, added_buttons.extend)
+
+    assert len(added_sensors) == 6
+    assert len(added_buttons) == 2
+    assert {type(s) for s in added_sensors} == {
+        WNSMSensor,
+        WNSMDailyConsumptionSensor,
+        WNSMLastReadingSensor,
+    }
+
+
+@pytest.mark.asyncio
+async def test_coordinator_consumption_cache_reuse_day_fallback_and_transient_fallback():
+    from homeassistant.util import dt as dt_util
+
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-1"
+    entry.data = {"username": "u", "password": "p", CONF_ZAEHLPUNKTE: []}
+    entry.options = {CONF_EXPOSE_QUARTER_HOUR_VALUES: True}
+
+    with patch("wnsm.coordinator.Smartmeter"):
+        coord = WNSMDataUpdateCoordinator(hass, entry)
+
+    yesterday = (dt_util.now().date() - timedelta(days=1)).isoformat()
+    cached = {
+        "daily_consumption": 7.5,
+        "daily_consumption_date": yesterday,
+        "daily_consumption_complete": True,
+        "quarter_hour_count": 96,
+        "quarter_hour_values": [{"start": f"{yesterday}T00:00:00Z", "value": 0.1}],
+    }
+    imp = MagicMock()
+    imp.last_bewegungsdaten = None
+    imp.last_import_status = "skipped_recent"
+    coord.async_smartmeter = MagicMock()
+    coord.async_smartmeter.get_bewegungsdaten = AsyncMock()
+
+    # 1. Valid cached yesterday + skipped_recent -> zero API calls
+    reused = await coord._resolve_consumption_attrs(
+        "AT001", ValueType.QUARTER_HOUR, imp, cached
+    )
+    assert reused == cached
+    coord.async_smartmeter.get_bewegungsdaten.assert_not_awaited()
+
+    # 2. Stale date triggers fetch, falls back to DAY if QH unitOfMeasurement is None
+    stale = {**cached, "daily_consumption_date": "2020-01-01"}
+    coord.async_smartmeter.get_bewegungsdaten = AsyncMock(
+        side_effect=[
+            {"granularity": "QH", "unitOfMeasurement": None, "values": []},
+            {
+                "granularity": "DAY",
+                "unitOfMeasurement": "WH",
+                "values": [{"zeitpunktVon": "2026-12-01T00:00:00Z", "wert": 4200}],
+            },
+        ]
+    )
+    fetched = await coord._resolve_consumption_attrs(
+        "AT001", ValueType.QUARTER_HOUR, imp, stale
+    )
+    assert fetched["daily_consumption"] == 4.2
+    assert fetched["daily_consumption_complete"] is True
+    assert coord.async_smartmeter.get_bewegungsdaten.await_count == 2
+
+    # 3. Transient error on fetch falls back to previous attrs, honoring expose_quarter_hour_values=False
+    coord.expose_quarter_hour_values = False
+    coord.async_smartmeter.get_bewegungsdaten = AsyncMock(
+        side_effect=SmartmeterQueryError("temporary")
+    )
+    fallback = await coord._resolve_consumption_attrs(
+        "AT001", ValueType.QUARTER_HOUR, imp, stale
+    )
+    assert fallback["daily_consumption"] == 7.5
+    assert "quarter_hour_values" not in fallback
+

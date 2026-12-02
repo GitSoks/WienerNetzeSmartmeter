@@ -69,7 +69,7 @@ class AnlagenType(enum.Enum):
         match label.upper():
             case 'TAGSTROM' | 'NACHTSTROM' | 'WAERMEPUMPE' | 'STROM' | 'WANDLER': 
                 return AnlagenType.CONSUMING
-            case 'BEZUG':
+            case 'BEZUG' | 'EINSPEISER' | 'EINSPEISUNG':
                 return AnlagenType.FEEDING
             case _:
                 raise NotImplementedError(f"AnlageType {label} not implemented")

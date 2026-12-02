@@ -1,0 +1,59 @@
+{
+  "config": {
+    "error": {
+      "auth": "Username or password invalid",
+      "connection_error": "Unable to connect to Wiener Netze API",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "Account is already configured",
+      "reauth_successful": "Re-authentication was successful"
+    },
+    "flow_title": "Wiener Netze Smartmeter",
+    "step": {
+      "user": {
+        "title": "Wiener Netze Smartmeter Authentication",
+        "description": "Enter your Wiener Netze Smartmeter credentials",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Wiener Netze Smartmeter",
+        "description": "Your credentials expired or changed. Please sign in again.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Wiener Netze Smartmeter Options",
+        "description": "Configure polling frequency and exposed 15-minute data attributes.",
+        "data": {
+          "scan_interval_hours": "Polling interval (hours)",
+          "expose_quarter_hour_values": "Expose quarter-hour values attribute"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "daily_consumption": {
+        "name": "Daily consumption"
+      },
+      "last_reading": {
+        "name": "Last reading"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Refresh data"
+      }
+    }
+  }
+}
