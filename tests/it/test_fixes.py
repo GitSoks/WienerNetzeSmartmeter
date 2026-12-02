@@ -425,10 +425,12 @@ async def test_import_statistics_imports_zero_consumption_hours_and_quiet_increm
         "unitOfMeasurement": None,
         "values": [],
     }
-    with caplog.at_level(logging.WARNING, logger="wnsm.importer"):
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="wnsm.importer"):
         res = await importer._import_statistics(start=start, end=end, total_usage=Decimal("5.0"))
     assert res is None
-    assert not caplog.records
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(rec.levelno == logging.DEBUG for rec in caplog.records)
 
 
 def test_extract_recent_consumption_dst_complete_day_verification():
