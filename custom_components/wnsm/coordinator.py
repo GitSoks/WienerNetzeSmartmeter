@@ -21,9 +21,11 @@ from .api.errors import SmartmeterError, SmartmeterLoginError
 from .const import (
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
     CONF_SCAN_INTERVAL_HOURS,
+    CONF_SMART_POLLING,
     CONF_ZAEHLPUNKTE,
     DEFAULT_EXPOSE_QUARTER_HOUR_VALUES,
     DEFAULT_SCAN_INTERVAL_HOURS,
+    DEFAULT_SMART_POLLING,
     DOMAIN,
 )
 from .importer import Importer, _unit_factor
@@ -37,6 +39,9 @@ _CONSUMPTION_ATTR_KEYS = (
     "daily_consumption_complete",
     "quarter_hour_count",
     "quarter_hour_values",
+    "base_load_w",
+    "peak_load_w",
+    "peak_load_at",
 )
 
 
@@ -100,11 +105,84 @@ def _select_target_day(
     return days_sorted[-1], False
 
 
+def _extract_power_metrics(ordered_slots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Derive 15-min baseload (P10) and peak load (W) from ordered quarter-hour slots."""
+    if not ordered_slots:
+        return {}
+    watts_sorted = sorted(float(slot["_raw_kwh"] * Decimal(4000)) for slot in ordered_slots)
+    pos = 0.10 * (len(watts_sorted) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(watts_sorted) - 1)
+    base_load_w = round(watts_sorted[lo] + (pos - lo) * (watts_sorted[hi] - watts_sorted[lo]))
+    peak_slot = max(ordered_slots, key=lambda slot: slot["_raw_kwh"])
+    peak_load_w = round(float(peak_slot["_raw_kwh"] * Decimal(4000)))
+    return {
+        "base_load_w": base_load_w,
+        "peak_load_w": peak_load_w,
+        "peak_load_at": peak_slot["start"],
+    }
+
+
+def _next_morning_delta(now_local: datetime, days_ahead: int, hour: int, minute: int) -> timedelta:
+    """Return DST-safe duration from now_local until target local wall-clock time."""
+    target_date = now_local.date() + timedelta(days=days_ahead)
+    target_local = datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        hour,
+        minute,
+        tzinfo=now_local.tzinfo,
+    )
+    delta = target_local.astimezone(timezone.utc) - now_local.astimezone(timezone.utc)
+    return max(delta, timedelta(minutes=15))
+
+
+def compute_smart_update_interval(
+    now_local: datetime,
+    scan_interval_hours: int,
+    yesterday_complete: bool,
+) -> timedelta:
+    """Compute polling interval aligned with Wiener Netze morning data publication."""
+    if now_local.tzinfo is None:
+        tz = dt_util.get_default_time_zone() or timezone.utc
+        now_local = now_local.replace(tzinfo=tz)
+
+    if yesterday_complete:
+        return max(_next_morning_delta(now_local, 1, 9, 30), timedelta(hours=1))
+    if 7 <= now_local.hour < 15:
+        return timedelta(hours=1)
+    if now_local.hour < 7:
+        return _next_morning_delta(now_local, 0, 8, 30)
+    return min(
+        timedelta(hours=max(1, scan_interval_hours)),
+        _next_morning_delta(now_local, 1, 8, 30),
+    )
+
+
+def _has_complete_yesterday_data(
+    results: dict[str, dict[str, Any]], yesterday_str: str
+) -> bool:
+    """Return True if all active meters already have complete data for yesterday."""
+    active_attrs = [
+        entry.get("attributes") or {}
+        for entry in results.values()
+        if AsyncSmartmeter.is_active(entry.get("attributes"))
+    ]
+    if not active_attrs:
+        return False
+    return all(
+        attrs.get("daily_consumption_date") == yesterday_str
+        and attrs.get("daily_consumption_complete") is True
+        for attrs in active_attrs
+    )
+
+
 def extract_recent_consumption_attrs(
     bewegungsdaten: dict[str, Any],
     expose_quarter_hour_values: bool = True,
 ) -> dict[str, Any]:
-    """Extract latest complete-day consumption and optional quarter-hour series."""
+    """Extract latest complete-day consumption, baseload/peak load, and optional QH series."""
     unit = bewegungsdaten.get("unitOfMeasurement")
     values = bewegungsdaten.get("values") or []
     if unit is None or not values:
@@ -127,10 +205,9 @@ def extract_recent_consumption_attrs(
         "daily_consumption_complete": is_complete,
     }
     if is_qh:
-        slots = [
-            {"start": slot["start"], "value": slot["value"]}
-            for slot in sorted(by_day[target_day].values(), key=lambda entry: entry["start"])
-        ]
+        ordered = sorted(by_day[target_day].values(), key=lambda entry: entry["start"])
+        attrs.update(_extract_power_metrics(ordered))
+        slots = [{"start": slot["start"], "value": slot["value"]} for slot in ordered]
         attrs["quarter_hour_count"] = len(slots)
         if expose_quarter_hour_values:
             attrs["quarter_hour_values"] = slots
@@ -178,8 +255,16 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
 
     def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry) -> None:
         self.config_entry = config_entry
-        scan_hours = int(
-            config_entry.options.get(CONF_SCAN_INTERVAL_HOURS, DEFAULT_SCAN_INTERVAL_HOURS)
+        self.scan_interval_hours = max(
+            1,
+            int(
+                config_entry.options.get(
+                    CONF_SCAN_INTERVAL_HOURS, DEFAULT_SCAN_INTERVAL_HOURS
+                )
+            ),
+        )
+        self.smart_polling = bool(
+            config_entry.options.get(CONF_SMART_POLLING, DEFAULT_SMART_POLLING)
         )
         self.expose_quarter_hour_values = bool(
             config_entry.options.get(
@@ -200,7 +285,7 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
             _LOGGER,
             config_entry=config_entry,
             name=DOMAIN,
-            update_interval=timedelta(hours=scan_hours),
+            update_interval=timedelta(hours=self.scan_interval_hours),
         )
 
     def _can_reuse_cached_consumption(
@@ -330,6 +415,24 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
             "attributes": attrs,
         }
 
+    def _update_polling_schedule(self, results: dict[str, dict[str, Any]]) -> None:
+        """Adjust update_interval for morning publish alignment when smart polling is enabled."""
+        if not self.smart_polling:
+            self.update_interval = timedelta(hours=self.scan_interval_hours)
+            return
+        now_local = dt_util.now()
+        yesterday_str = (now_local.date() - timedelta(days=1)).isoformat()
+        yesterday_complete = _has_complete_yesterday_data(results, yesterday_str)
+        next_interval = compute_smart_update_interval(
+            now_local, self.scan_interval_hours, yesterday_complete
+        )
+        self.update_interval = next_interval
+        _LOGGER.debug(
+            "Smart polling scheduled next update in %s (yesterday_complete=%s)",
+            next_interval,
+            yesterday_complete,
+        )
+
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Authenticate once, fetch contracts once, and update all configured meters."""
         prev_data = self.data or {}
@@ -342,6 +445,7 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
                 results[zp_num] = await self._update_single_zaehlpunkt(
                     zp_cfg, contracts, prev_data.get(zp_num, {})
                 )
+            self._update_polling_schedule(results)
             return results
         except SmartmeterLoginError as err:
             self.smartmeter.reset()
@@ -349,4 +453,6 @@ class WNSMDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]
         except (TimeoutError, RuntimeError, SmartmeterError) as err:
             if getattr(err, "code", None) == 401:
                 self.smartmeter.reset()
+            if self.smart_polling:
+                self.update_interval = timedelta(hours=min(self.scan_interval_hours, 2))
             raise UpdateFailed(f"Error communicating with Wiener Netze API: {err}") from err

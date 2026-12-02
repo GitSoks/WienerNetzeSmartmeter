@@ -2,14 +2,17 @@
     component constants
 """
 DOMAIN = "wnsm"
-PLATFORMS = ["sensor", "button"]
+PLATFORMS = ["sensor", "button", "binary_sensor"]
 
 CONF_ZAEHLPUNKTE = "zaehlpunkte"
 CONF_SCAN_INTERVAL_HOURS = "scan_interval_hours"
 CONF_EXPOSE_QUARTER_HOUR_VALUES = "expose_quarter_hour_values"
+CONF_SMART_POLLING = "smart_polling"
 
 DEFAULT_SCAN_INTERVAL_HOURS = 6
 DEFAULT_EXPOSE_QUARTER_HOUR_VALUES = True
+DEFAULT_SMART_POLLING = True
+DEFAULT_STALE_THRESHOLD_HOURS = 72
 
 ATTRS_ZAEHLPUNKT_CALL = [
     ("zaehlpunktnummer", "zaehlpunktnummer"),

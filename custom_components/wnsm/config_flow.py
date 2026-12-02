@@ -17,9 +17,11 @@ from .const import (
     ATTRS_ZAEHLPUNKTE_CALL,
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
     CONF_SCAN_INTERVAL_HOURS,
+    CONF_SMART_POLLING,
     CONF_ZAEHLPUNKTE,
     DEFAULT_EXPOSE_QUARTER_HOUR_VALUES,
     DEFAULT_SCAN_INTERVAL_HOURS,
+    DEFAULT_SMART_POLLING,
     DOMAIN,
 )
 from .utils import translate_dict
@@ -38,6 +40,11 @@ def _active_zaehlpunkte_from_contracts(zps: list[dict[str, Any]]) -> list[dict[s
         for zp in zps
         if zp.get("isActive")
     ]
+
+
+def _normalize_username(username: str) -> str:
+    """Normalize Wiener Netze username for duplicate-entry detection."""
+    return username.strip().lower()
 
 
 class WienerNetzeSmartMeterCustomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -85,16 +92,84 @@ class WienerNetzeSmartMeterCustomConfigFlow(config_entries.ConfigFlow, domain=DO
             errors["base"] = "unknown"
         return [], errors
 
+    def _has_conflicting_entry(
+        self, normalized_username: str, exclude_entry_id: str | None = None
+    ) -> bool:
+        """Return True if another entry already uses this normalized username."""
+        for existing in self._async_current_entries():
+            if exclude_entry_id and existing.entry_id == exclude_entry_id:
+                continue
+            existing_id = existing.unique_id or str(existing.data.get(CONF_USERNAME, ""))
+            if _normalize_username(existing_id) == normalized_username:
+                return True
+        return False
+
+    async def _async_update_existing_entry(
+        self,
+        entry: config_entries.ConfigEntry,
+        step_id: str,
+        user_input: Optional[dict[str, Any]],
+    ):
+        """Shared handler for reauth_confirm and reconfigure steps."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            username = user_input[CONF_USERNAME].strip()
+            normalized = _normalize_username(username)
+            if self._has_conflicting_entry(normalized, exclude_entry_id=entry.entry_id):
+                return self.async_abort(reason="already_configured")
+
+            zps, errors = await self._try_validate(username, user_input[CONF_PASSWORD])
+            if not errors:
+                data_updates: dict[str, Any] = {
+                    CONF_USERNAME: username,
+                    CONF_PASSWORD: user_input[CONF_PASSWORD],
+                }
+                active_zps = _active_zaehlpunkte_from_contracts(zps)
+                if active_zps:
+                    data_updates[CONF_ZAEHLPUNKTE] = active_zps
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=normalized,
+                    data_updates=data_updates,
+                )
+
+        default_username = (
+            user_input[CONF_USERNAME]
+            if user_input is not None
+            else entry.data.get(CONF_USERNAME, "")
+        )
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_USERNAME, default=default_username): cv.string,
+                vol.Required(CONF_PASSWORD): cv.string,
+            }
+        )
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=schema,
+            errors=errors,
+        )
+
     async def async_step_user(self, user_input: Optional[dict[str, Any]] = None):
         """Invoked when a user initiates a flow via the user interface."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            zps, errors = await self._try_validate(
-                user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
-            )
+            username = user_input[CONF_USERNAME].strip()
+            normalized = _normalize_username(username)
+            if self._has_conflicting_entry(normalized):
+                return self.async_abort(reason="already_configured")
+
+            await self.async_set_unique_id(normalized)
+            self._abort_if_unique_id_configured()
+
+            zps, errors = await self._try_validate(username, user_input[CONF_PASSWORD])
             if not errors:
-                self.data = dict(user_input)
-                self.data[CONF_ZAEHLPUNKTE] = _active_zaehlpunkte_from_contracts(zps)
+                self.data = {
+                    **user_input,
+                    CONF_USERNAME: username,
+                    CONF_ZAEHLPUNKTE: _active_zaehlpunkte_from_contracts(zps),
+                }
                 return self.async_create_entry(
                     title="Wiener Netze Smartmeter", data=self.data
                 )
@@ -109,46 +184,19 @@ class WienerNetzeSmartMeterCustomConfigFlow(config_entries.ConfigFlow, domain=DO
 
     async def async_step_reauth_confirm(self, user_input: Optional[dict[str, Any]] = None):
         """Confirm new credentials during reauthentication."""
-        reauth_entry = self._get_reauth_entry()
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            zps, errors = await self._try_validate(
-                user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
-            )
-            if not errors:
-                data_updates = {
-                    CONF_USERNAME: user_input[CONF_USERNAME],
-                    CONF_PASSWORD: user_input[CONF_PASSWORD],
-                }
-                active_zps = _active_zaehlpunkte_from_contracts(zps)
-                if active_zps:
-                    data_updates[CONF_ZAEHLPUNKTE] = active_zps
-                return self.async_update_reload_and_abort(
-                    reauth_entry,
-                    data_updates=data_updates,
-                )
-
-        default_username = (
-            user_input[CONF_USERNAME]
-            if user_input is not None
-            else reauth_entry.data.get(CONF_USERNAME, "")
+        return await self._async_update_existing_entry(
+            self._get_reauth_entry(), "reauth_confirm", user_input
         )
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_USERNAME, default=default_username): cv.string,
-                vol.Required(CONF_PASSWORD): cv.string,
-            }
-        )
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=schema,
-            errors=errors,
+
+    async def async_step_reconfigure(self, user_input: Optional[dict[str, Any]] = None):
+        """Handle manual reconfiguration of credentials and active meters."""
+        return await self._async_update_existing_entry(
+            self._get_reconfigure_entry(), "reconfigure", user_input
         )
 
 
 class WNSMOptionsFlow(config_entries.OptionsFlow):
-    """Options flow for polling interval and quarter-hour attribute exposure."""
+    """Options flow for polling interval, smart schedule, and quarter-hour attributes."""
 
     async def async_step_init(self, user_input: Optional[dict[str, Any]] = None):
         """Manage the integration options."""
@@ -160,6 +208,11 @@ class WNSMOptionsFlow(config_entries.OptionsFlow):
                 CONF_SCAN_INTERVAL_HOURS, DEFAULT_SCAN_INTERVAL_HOURS
             )
         )
+        smart_polling_default = bool(
+            self.config_entry.options.get(
+                CONF_SMART_POLLING, DEFAULT_SMART_POLLING
+            )
+        )
         qh_default = bool(
             self.config_entry.options.get(
                 CONF_EXPOSE_QUARTER_HOUR_VALUES, DEFAULT_EXPOSE_QUARTER_HOUR_VALUES
@@ -167,6 +220,7 @@ class WNSMOptionsFlow(config_entries.OptionsFlow):
         )
         schema = vol.Schema(
             {
+                vol.Required(CONF_SMART_POLLING, default=smart_polling_default): bool,
                 vol.Required(CONF_SCAN_INTERVAL_HOURS, default=scan_default): vol.All(
                     vol.Coerce(int), vol.Range(min=1, max=24)
                 ),

@@ -14,7 +14,13 @@ import voluptuous as vol
 
 from .const import DOMAIN
 from .coordinator import WNSMDataUpdateCoordinator
-from .wnsm_sensor import WNSMDailyConsumptionSensor, WNSMLastReadingSensor, WNSMSensor
+from .wnsm_sensor import (
+    WNSMBaseLoadSensor,
+    WNSMDailyConsumptionSensor,
+    WNSMLastReadingSensor,
+    WNSMPeakLoadSensor,
+    WNSMSensor,
+)
 
 # Time between updating data from Wiener Netze (used by legacy YAML platform)
 SCAN_INTERVAL = timedelta(minutes=60 * 6)
@@ -43,6 +49,8 @@ async def async_setup_entry(
             [
                 WNSMSensor(coordinator=coordinator, zaehlpunkt=zp_num),
                 WNSMDailyConsumptionSensor(coordinator, zp_num),
+                WNSMBaseLoadSensor(coordinator, zp_num),
+                WNSMPeakLoadSensor(coordinator, zp_num),
                 WNSMLastReadingSensor(coordinator, zp_num),
             ]
         )

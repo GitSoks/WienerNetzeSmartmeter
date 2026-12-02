@@ -7,11 +7,11 @@ from typing import Any, Optional
 
 from homeassistant.components.sensor import (
     ENTITY_ID_FORMAT,
+    RestoreSensor,
     SensorDeviceClass,
-    SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory, UnitOfEnergy
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util, slugify
@@ -21,6 +21,7 @@ from .api import Smartmeter
 from .api.constants import ValueType
 from .api.errors import SmartmeterError
 from .coordinator import (
+    _CONSUMPTION_ATTR_KEYS,
     WNSMDataUpdateCoordinator,
     build_device_info,
     extract_recent_consumption_attrs,
@@ -31,13 +32,36 @@ from .utils import before, today
 
 _LOGGER = logging.getLogger(__name__)
 
+_RESTORABLE_ATTR_KEYS = (
+    *_CONSUMPTION_ATTR_KEYS,
+    "last_reading_at",
+    "reading_estimated",
+    "obis_code",
+)
 
-class _WNSMCoordinatorEntity(CoordinatorEntity[WNSMDataUpdateCoordinator], SensorEntity):
-    """Shared coordinator helpers for WNSM sensor entities."""
+
+class _WNSMCoordinatorEntity(CoordinatorEntity[WNSMDataUpdateCoordinator], RestoreSensor):
+    """Shared coordinator and state-restoration helpers for WNSM sensor entities."""
 
     def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
         super().__init__(coordinator)
         self.zaehlpunkt = zaehlpunkt
+        self._restored_native_value: Any = None
+        self._restored_attributes: dict[str, Any] = {}
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to coordinator updates and restore last persisted state as fallback."""
+        await super().async_added_to_hass()
+        last_data = await self.async_get_last_sensor_data()
+        if last_data is not None and last_data.native_value is not None:
+            self._restored_native_value = last_data.native_value
+        last_state = await self.async_get_last_state()
+        if last_state is not None and last_state.attributes:
+            self._restored_attributes = {
+                key: last_state.attributes[key]
+                for key in _RESTORABLE_ATTR_KEYS
+                if key in last_state.attributes
+            }
 
     def _entry(self) -> dict[str, Any]:
         if self.coordinator.data is None:
@@ -47,12 +71,18 @@ class _WNSMCoordinatorEntity(CoordinatorEntity[WNSMDataUpdateCoordinator], Senso
     def _entry_attrs(self) -> dict[str, Any]:
         return dict(self._entry().get("attributes") or {})
 
+    def _attr_or_restored(self, key: str) -> Any:
+        attrs = self._entry_attrs()
+        if key in attrs and attrs[key] is not None:
+            return attrs[key]
+        return self._restored_attributes.get(key)
+
     @property
     def device_info(self) -> DeviceInfo:
         return build_device_info(self.zaehlpunkt, self._entry_attrs())
 
 
-class WNSMSensor(SensorEntity):
+class WNSMSensor(RestoreSensor):
     """Primary Wiener Netze Smartmeter meter-reading sensor for a Zaehlpunkt."""
 
     _unrecorded_attributes = frozenset({"quarter_hour_values"})
@@ -78,11 +108,14 @@ class WNSMSensor(SensorEntity):
         self._attr_state_class = SensorStateClass.TOTAL_INCREASING
         self._attr_device_class = SensorDeviceClass.ENERGY
         self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+        self._attr_suggested_display_precision = 2
 
         self.attrs: dict[str, Any] = {}
         self._name: str = zaehlpunkt
         self._available: bool = True
         self._updatets: str | None = None
+        self._restored_native_value: int | float | None = None
+        self._restored_attributes: dict[str, Any] = {}
 
     def _coord_entry(self) -> dict[str, Any]:
         if self.coordinator is None or self.coordinator.data is None:
@@ -92,13 +125,17 @@ class WNSMSensor(SensorEntity):
     @property
     def native_value(self) -> int | float | None:
         if self.coordinator is not None:
-            return self._coord_entry().get("meter_reading")
+            val = self._coord_entry().get("meter_reading")
+            return val if val is not None else self._restored_native_value
         return self._attr_native_value
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         if self.coordinator is not None:
-            return self._coord_entry().get("attributes", {})
+            attrs = dict(self._coord_entry().get("attributes") or {})
+            for key, value in self._restored_attributes.items():
+                attrs.setdefault(key, value)
+            return attrs
         return self._attr_extra_state_attributes
 
     @property
@@ -149,8 +186,24 @@ class WNSMSensor(SensorEntity):
         return self._available
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to coordinator updates when backed by a coordinator."""
+        """Restore persisted reading as fallback and subscribe to coordinator updates."""
         await super().async_added_to_hass()
+        last_data = await self.async_get_last_sensor_data()
+        if last_data is not None and last_data.native_value is not None:
+            self._restored_native_value = last_data.native_value
+            if self.coordinator is None and self._attr_native_value is None:
+                self._attr_native_value = last_data.native_value
+        last_state = await self.async_get_last_state()
+        if last_state is not None and last_state.attributes:
+            restored = {
+                key: last_state.attributes[key]
+                for key in _RESTORABLE_ATTR_KEYS
+                if key in last_state.attributes
+            }
+            self._restored_attributes = restored
+            if self.coordinator is None and not self._attr_extra_state_attributes:
+                self._attr_extra_state_attributes = dict(restored)
+
         if self.coordinator is not None:
             self.async_on_remove(
                 self.coordinator.async_add_listener(self.async_write_ha_state)
@@ -227,13 +280,7 @@ class WNSMSensor(SensorEntity):
         if recent_attrs:
             attrs.update(recent_attrs)
         else:
-            for key in (
-                "daily_consumption",
-                "daily_consumption_date",
-                "daily_consumption_complete",
-                "quarter_hour_count",
-                "quarter_hour_values",
-            ):
+            for key in _CONSUMPTION_ATTR_KEYS:
                 if key in prev_attrs:
                     attrs[key] = prev_attrs[key]
 
@@ -275,6 +322,7 @@ class WNSMDailyConsumptionSensor(_WNSMCoordinatorEntity):
     _attr_translation_key = "daily_consumption"
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 3
 
     def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
         super().__init__(coordinator, zaehlpunkt)
@@ -288,16 +336,94 @@ class WNSMDailyConsumptionSensor(_WNSMCoordinatorEntity):
 
     @property
     def native_value(self) -> float | None:
-        return self._entry_attrs().get("daily_consumption")
+        val = self._entry_attrs().get("daily_consumption")
+        if val is not None:
+            return val
+        return self._restored_native_value
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attrs = self._entry_attrs()
         result: dict[str, Any] = {}
         for key in ("daily_consumption_date", "daily_consumption_complete", "quarter_hour_count"):
-            if key in attrs:
-                result[key] = attrs[key]
+            val = self._attr_or_restored(key)
+            if val is not None:
+                result[key] = val
         return result
+
+
+class WNSMBaseLoadSensor(_WNSMCoordinatorEntity):
+    """Dedicated sensor exposing estimated daily baseload (P10 of 15-min intervals) in W."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "base_load"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_suggested_display_precision = 0
+    _attr_icon = "mdi:home-lightning-bolt-outline"
+
+    def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
+        super().__init__(coordinator, zaehlpunkt)
+        self._attr_unique_id = f"{zaehlpunkt}_base_load"
+
+    @property
+    def native_value(self) -> int | float | None:
+        val = self._entry_attrs().get("base_load_w")
+        if val is not None:
+            return val
+        return self._restored_native_value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key in ("daily_consumption_date", "daily_consumption_complete", "quarter_hour_count"):
+            val = self._attr_or_restored(key)
+            if val is not None:
+                result[key] = val
+        return result
+
+
+class WNSMPeakLoadSensor(_WNSMCoordinatorEntity):
+    """Dedicated sensor exposing maximum 15-minute average power demand in W."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "peak_load"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_suggested_display_precision = 0
+    _attr_icon = "mdi:flash-alert-outline"
+
+    def __init__(self, coordinator: WNSMDataUpdateCoordinator, zaehlpunkt: str) -> None:
+        super().__init__(coordinator, zaehlpunkt)
+        self._attr_unique_id = f"{zaehlpunkt}_peak_load"
+
+    @property
+    def native_value(self) -> int | float | None:
+        val = self._entry_attrs().get("peak_load_w")
+        if val is not None:
+            return val
+        return self._restored_native_value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key in ("peak_load_at", "daily_consumption_date", "quarter_hour_count"):
+            val = self._attr_or_restored(key)
+            if val is not None:
+                result[key] = val
+        return result
+
+
+def _parse_utc_datetime(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if not raw:
+        return None
+    parsed = dt_util.parse_datetime(str(raw))
+    if parsed is None:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 class WNSMLastReadingSensor(_WNSMCoordinatorEntity):
@@ -314,21 +440,16 @@ class WNSMLastReadingSensor(_WNSMCoordinatorEntity):
 
     @property
     def native_value(self) -> datetime | None:
-        raw_ts = self._entry_attrs().get("last_reading_at")
-        if not raw_ts:
-            return None
-        parsed = dt_util.parse_datetime(str(raw_ts))
-        if parsed is None:
-            return None
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed
+        parsed = _parse_utc_datetime(self._entry_attrs().get("last_reading_at"))
+        if parsed is not None:
+            return parsed
+        return _parse_utc_datetime(self._restored_native_value)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        attrs = self._entry_attrs()
         result: dict[str, Any] = {}
         for key in ("reading_estimated", "obis_code"):
-            if key in attrs:
-                result[key] = attrs[key]
+            val = self._attr_or_restored(key)
+            if val is not None:
+                result[key] = val
         return result

@@ -7,7 +7,8 @@
     },
     "abort": {
       "already_configured": "Konto ist bereits eingerichtet",
-      "reauth_successful": "Erneute Authentifizierung erfolgreich"
+      "reauth_successful": "Erneute Authentifizierung erfolgreich",
+      "reconfigure_successful": "Neukonfiguration erfolgreich"
     },
     "flow_title": "Wiener Netze Smartmeter",
     "step": {
@@ -26,6 +27,14 @@
           "username": "Benutzername",
           "password": "Passwort"
         }
+      },
+      "reconfigure": {
+        "title": "Wiener Netze Smartmeter neu konfigurieren",
+        "description": "Aktualisieren Sie Ihre Wiener Netze Zugangsdaten oder erneuern Sie die zugewiesenen Zählpunkte.",
+        "data": {
+          "username": "Benutzername",
+          "password": "Passwort"
+        }
       }
     }
   },
@@ -33,9 +42,10 @@
     "step": {
       "init": {
         "title": "Wiener Netze Smartmeter Optionen",
-        "description": "Abfrageintervall und Bereitstellung der 15-Minuten-Werte konfigurieren.",
+        "description": "Smart-Polling für das morgendliche Veröffentlichungsfenster, Fallback-Intervall und 15-Minuten-Werte konfigurieren.",
         "data": {
-          "scan_interval_hours": "Abfrageintervall (Stunden)",
+          "smart_polling": "Smart-Polling (an das morgendliche Wiener-Netze-Fenster angepasst)",
+          "scan_interval_hours": "Fallback-Abfrageintervall (Stunden)",
           "expose_quarter_hour_values": "Attribut für 15-Minuten-Werte bereitstellen"
         }
       }
@@ -46,8 +56,19 @@
       "daily_consumption": {
         "name": "Tagesverbrauch"
       },
+      "base_load": {
+        "name": "Grundlast"
+      },
+      "peak_load": {
+        "name": "Spitzenlast"
+      },
       "last_reading": {
         "name": "Letzte Ablesung"
+      }
+    },
+    "binary_sensor": {
+      "data_stale": {
+        "name": "Datenproblem"
       }
     },
     "button": {

@@ -7,7 +7,8 @@
     },
     "abort": {
       "already_configured": "Account is already configured",
-      "reauth_successful": "Re-authentication was successful"
+      "reauth_successful": "Re-authentication was successful",
+      "reconfigure_successful": "Reconfiguration was successful"
     },
     "flow_title": "Wiener Netze Smartmeter",
     "step": {
@@ -26,6 +27,14 @@
           "username": "Username",
           "password": "Password"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Wiener Netze Smartmeter",
+        "description": "Update your Wiener Netze credentials or refresh assigned smart meters.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
       }
     }
   },
@@ -33,9 +42,10 @@
     "step": {
       "init": {
         "title": "Wiener Netze Smartmeter Options",
-        "description": "Configure polling frequency and exposed 15-minute data attributes.",
+        "description": "Configure smart morning polling, fallback interval, and exposed 15-minute data attributes.",
         "data": {
-          "scan_interval_hours": "Polling interval (hours)",
+          "smart_polling": "Smart polling (aligned with Wiener Netze morning publish window)",
+          "scan_interval_hours": "Fallback polling interval (hours)",
           "expose_quarter_hour_values": "Expose quarter-hour values attribute"
         }
       }
@@ -46,8 +56,19 @@
       "daily_consumption": {
         "name": "Daily consumption"
       },
+      "base_load": {
+        "name": "Base load"
+      },
+      "peak_load": {
+        "name": "Peak load"
+      },
       "last_reading": {
         "name": "Last reading"
+      }
+    },
+    "binary_sensor": {
+      "data_stale": {
+        "name": "Data problem"
       }
     },
     "button": {

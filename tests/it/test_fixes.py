@@ -8,6 +8,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.components.sensor import SensorDeviceClass, SensorExtraStoredData
+from homeassistant.const import UnitOfPower
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
 import pytest
@@ -15,6 +18,7 @@ import requests
 import voluptuous as vol
 
 import wnsm
+import wnsm.binary_sensor as wnsm_binary_sensor_platform
 import wnsm.button as wnsm_button_platform
 from wnsm.config_flow import (
     WienerNetzeSmartMeterCustomConfigFlow,
@@ -23,19 +27,25 @@ from wnsm.config_flow import (
 from wnsm.const import (
     CONF_EXPOSE_QUARTER_HOUR_VALUES,
     CONF_SCAN_INTERVAL_HOURS,
+    CONF_SMART_POLLING,
     CONF_ZAEHLPUNKTE,
+    DEFAULT_STALE_THRESHOLD_HOURS,
     DOMAIN,
     PLATFORMS,
 )
 from wnsm.coordinator import (
     WNSMDataUpdateCoordinator,
+    compute_smart_update_interval,
     extract_recent_consumption_attrs,
 )
+from wnsm.diagnostics import async_get_config_entry_diagnostics
 from wnsm.importer import Importer, _bucket_by_hour
 import wnsm.sensor as wnsm_sensor_platform
 from wnsm.wnsm_sensor import (
+    WNSMBaseLoadSensor,
     WNSMDailyConsumptionSensor,
     WNSMLastReadingSensor,
+    WNSMPeakLoadSensor,
     WNSMSensor,
 )
 from wnsm.AsyncSmartmeter import AsyncSmartmeter
@@ -72,7 +82,7 @@ def _mock_hass() -> MagicMock:
 def test_domain_constants_consistent():
     assert wnsm.DOMAIN == DOMAIN == "wnsm"
     assert wnsm_sensor_platform.DOMAIN == DOMAIN == "wnsm"
-    assert PLATFORMS == ["sensor", "button"]
+    assert PLATFORMS == ["sensor", "button", "binary_sensor"]
 
 
 @pytest.mark.asyncio
@@ -102,14 +112,14 @@ async def test_async_setup_and_unload_entry_lifecycle():
         assert hass.data[DOMAIN]["entry-1"] is coord
         entry.async_on_unload.assert_called_once_with("unsub")
         hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
-            entry, ["sensor", "button"]
+            entry, ["sensor", "button", "binary_sensor"]
         )
 
     result = await wnsm.async_unload_entry(hass, entry)
     assert result is True
     assert "entry-1" not in hass.data[DOMAIN]
     hass.config_entries.async_unload_platforms.assert_awaited_once_with(
-        entry, ["sensor", "button"]
+        entry, ["sensor", "button", "binary_sensor"]
     )
 
 
@@ -682,9 +692,14 @@ async def test_coordinator_auth_and_update_error_translations():
 
 
 @pytest.mark.asyncio
-async def test_config_flow_reauth_and_options_flow():
+async def test_config_flow_reauth_reconfigure_duplicate_and_options_flow():
     flow = WienerNetzeSmartMeterCustomConfigFlow()
+    flow.context = {}
     flow.hass = _mock_hass()
+    flow.hass.config_entries = MagicMock()
+    flow.hass.config_entries.async_entries.return_value = []
+    flow.hass.config_entries.async_entry_for_domain_unique_id.return_value = None
+    flow.hass.config_entries.flow.async_progress_by_handler.return_value = []
 
     # Connection error maps to connection_error
     with patch.object(flow, "validate_auth", side_effect=SmartmeterConnectionError("timeout")):
@@ -697,12 +712,22 @@ async def test_config_flow_reauth_and_options_flow():
         res = await flow.async_step_user({"username": "u", "password": "p"})
     assert res["errors"]["base"] == "auth"
 
-    # Reauth confirms & reloads existing entry
-    reauth_entry = MagicMock()
-    reauth_entry.data = {"username": "old@example.com", "password": "old"}
-    flow._get_reauth_entry = MagicMock(return_value=reauth_entry)
-    flow.async_update_reload_and_abort = MagicMock(return_value={"type": "abort", "reason": "reauth_successful"})
+    # Duplicate account guard (normalizes whitespace & case)
+    existing = MagicMock()
+    existing.entry_id = "existing-1"
+    existing.unique_id = "user@example.com"
+    existing.data = {"username": "User@example.com"}
+    flow.hass.config_entries.async_entries.return_value = [existing]
+    dup_res = await flow.async_step_user({"username": "  USER@example.com ", "password": "p"})
+    assert dup_res["type"] == "abort"
+    assert dup_res["reason"] == "already_configured"
 
+    # Reauth confirms & reloads existing entry
+    flow.hass.config_entries.async_entries.return_value = [existing]
+    flow._get_reauth_entry = MagicMock(return_value=existing)
+    flow.async_update_reload_and_abort = MagicMock(
+        return_value={"type": "abort", "reason": "reauth_successful"}
+    )
     with patch.object(
         flow,
         "validate_auth",
@@ -714,20 +739,70 @@ async def test_config_flow_reauth_and_options_flow():
     assert reauth_res["reason"] == "reauth_successful"
     flow.async_update_reload_and_abort.assert_called_once()
 
-    # Options flow validation & persistence
+    # Reconfigure updates credentials, refreshes Zaehlpunkte, and rejects collision with other entry
+    other_entry = MagicMock()
+    other_entry.entry_id = "existing-2"
+    other_entry.unique_id = "taken@example.com"
+    other_entry.data = {"username": "taken@example.com"}
+    flow.hass.config_entries.async_entries.return_value = [existing, other_entry]
+    flow._get_reconfigure_entry = MagicMock(return_value=existing)
+
+    reconf_form = await flow.async_step_reconfigure()
+    assert reconf_form["type"] == "form"
+    assert reconf_form["step_id"] == "reconfigure"
+
+    conflict_res = await flow.async_step_reconfigure(
+        {"username": "TAKEN@example.com", "password": "pw"}
+    )
+    assert conflict_res["type"] == "abort"
+    assert conflict_res["reason"] == "already_configured"
+
+    flow.async_update_reload_and_abort = MagicMock(
+        return_value={"type": "abort", "reason": "reconfigure_successful"}
+    )
+    with patch.object(
+        flow,
+        "validate_auth",
+        return_value=[{"zaehlpunktnummer": "AT009", "isActive": True}],
+    ):
+        reconf_ok = await flow.async_step_reconfigure(
+            {"username": "updated@example.com", "password": "pw2"}
+        )
+    assert reconf_ok["reason"] == "reconfigure_successful"
+    _, kwargs = flow.async_update_reload_and_abort.call_args
+    assert kwargs["unique_id"] == "updated@example.com"
+    assert kwargs["data_updates"]["username"] == "updated@example.com"
+    assert kwargs["data_updates"][CONF_ZAEHLPUNKTE][0]["zaehlpunktnummer"] == "AT009"
+
+    # Options flow validation & persistence (including smart_polling)
     options_flow = WNSMOptionsFlow()
     options_entry = MagicMock()
-    options_entry.options = {CONF_SCAN_INTERVAL_HOURS: 6, CONF_EXPOSE_QUARTER_HOUR_VALUES: True}
+    options_entry.options = {
+        CONF_SMART_POLLING: True,
+        CONF_SCAN_INTERVAL_HOURS: 6,
+        CONF_EXPOSE_QUARTER_HOUR_VALUES: True,
+    }
     with patch.object(WNSMOptionsFlow, "config_entry", options_entry):
         form = await options_flow.async_step_init()
         assert form["step_id"] == "init"
         with pytest.raises(vol.Invalid):
-            form["data_schema"]({CONF_SCAN_INTERVAL_HOURS: 48, CONF_EXPOSE_QUARTER_HOUR_VALUES: True})
+            form["data_schema"](
+                {
+                    CONF_SMART_POLLING: True,
+                    CONF_SCAN_INTERVAL_HOURS: 48,
+                    CONF_EXPOSE_QUARTER_HOUR_VALUES: True,
+                }
+            )
         saved = await options_flow.async_step_init(
-            {CONF_SCAN_INTERVAL_HOURS: 12, CONF_EXPOSE_QUARTER_HOUR_VALUES: False}
+            {
+                CONF_SMART_POLLING: False,
+                CONF_SCAN_INTERVAL_HOURS: 12,
+                CONF_EXPOSE_QUARTER_HOUR_VALUES: False,
+            }
         )
     assert saved["type"] == "create_entry"
     assert saved["data"] == {
+        CONF_SMART_POLLING: False,
         CONF_SCAN_INTERVAL_HOURS: 12,
         CONF_EXPOSE_QUARTER_HOUR_VALUES: False,
     }
@@ -750,14 +825,17 @@ def test_manifest_translations_and_removed_statistics_sensor():
     de = json.loads((component_dir / "translations" / "de.json").read_text(encoding="utf-8"))
     assert strings == en
     assert set(de["config"]["step"].keys()) == set(strings["config"]["step"].keys())
+    assert set(de["config"]["abort"].keys()) == set(strings["config"]["abort"].keys())
     assert set(de["options"]["step"]["init"]["data"].keys()) == set(
         strings["options"]["step"]["init"]["data"].keys()
     )
     assert set(de["entity"].keys()) == set(strings["entity"].keys())
+    for platform_key, entity_keys in strings["entity"].items():
+        assert set(de["entity"][platform_key].keys()) == set(entity_keys.keys())
 
 
 @pytest.mark.asyncio
-async def test_sensor_and_button_async_setup_entry_register_expected_entities():
+async def test_platforms_async_setup_entry_register_expected_entities():
     hass = MagicMock()
     entry = MagicMock()
     entry.entry_id = "entry-1"
@@ -767,15 +845,23 @@ async def test_sensor_and_button_async_setup_entry_register_expected_entities():
 
     added_sensors = []
     added_buttons = []
+    added_binary = []
     await wnsm_sensor_platform.async_setup_entry(hass, entry, added_sensors.extend)
     await wnsm_button_platform.async_setup_entry(hass, entry, added_buttons.extend)
+    await wnsm_binary_sensor_platform.async_setup_entry(hass, entry, added_binary.extend)
 
-    assert len(added_sensors) == 6
+    assert len(added_sensors) == 10
     assert len(added_buttons) == 2
+    assert len(added_binary) == 2
     assert {type(s) for s in added_sensors} == {
         WNSMSensor,
         WNSMDailyConsumptionSensor,
+        WNSMBaseLoadSensor,
+        WNSMPeakLoadSensor,
         WNSMLastReadingSensor,
+    }
+    assert {type(b) for b in added_binary} == {
+        wnsm_binary_sensor_platform.WNSMDataStaleBinarySensor,
     }
 
 
@@ -797,6 +883,9 @@ async def test_coordinator_consumption_cache_reuse_day_fallback_and_transient_fa
         "daily_consumption": 7.5,
         "daily_consumption_date": yesterday,
         "daily_consumption_complete": True,
+        "base_load_w": 120,
+        "peak_load_w": 560,
+        "peak_load_at": f"{yesterday}T07:00:00Z",
         "quarter_hour_count": 96,
         "quarter_hour_values": [{"start": f"{yesterday}T00:00:00Z", "value": 0.1}],
     }
@@ -830,6 +919,7 @@ async def test_coordinator_consumption_cache_reuse_day_fallback_and_transient_fa
     )
     assert fetched["daily_consumption"] == 4.2
     assert fetched["daily_consumption_complete"] is True
+    assert "base_load_w" not in fetched
     assert coord.async_smartmeter.get_bewegungsdaten.await_count == 2
 
     # 3. Transient error on fetch falls back to previous attrs, honoring expose_quarter_hour_values=False
@@ -841,5 +931,276 @@ async def test_coordinator_consumption_cache_reuse_day_fallback_and_transient_fa
         "AT001", ValueType.QUARTER_HOUR, imp, stale
     )
     assert fallback["daily_consumption"] == 7.5
+    assert fallback["base_load_w"] == 120
     assert "quarter_hour_values" not in fallback
+
+
+def test_baseload_peak_load_extraction_and_power_sensors():
+    vienna = ZoneInfo("Europe/Vienna")
+    # 10 slots: 0.025 kWh (100W) x2, 0.030 (120W) x4, 0.050 (200W) x3, 0.144 (576W) x1
+    raw_kwh = [0.025, 0.025, 0.030, 0.030, 0.030, 0.030, 0.050, 0.050, 0.050, 0.144]
+    start_utc = datetime(2026, 11, 30, 0, 0, tzinfo=timezone.utc)
+    values = [
+        {
+            "zeitpunktVon": (start_utc + timedelta(minutes=15 * idx)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "wert": val,
+        }
+        for idx, val in enumerate(raw_kwh)
+    ]
+    payload = {"granularity": "QH", "unitOfMeasurement": "KWH", "values": values}
+    with patch("wnsm.coordinator.dt_util.get_default_time_zone", return_value=vienna):
+        attrs = extract_recent_consumption_attrs(payload, expose_quarter_hour_values=False)
+
+    assert attrs["base_load_w"] == 100
+    assert attrs["peak_load_w"] == 576
+    assert attrs["peak_load_at"] == "2026-11-30T02:15:00Z"
+
+    coord = MagicMock()
+    coord.data = {"AT001": {"meter_reading": 1234.56, "attributes": attrs}}
+    coord.last_update_success = True
+
+    main = WNSMSensor(coordinator=coord, zaehlpunkt="AT001")
+    daily = WNSMDailyConsumptionSensor(coord, "AT001")
+    base = WNSMBaseLoadSensor(coord, "AT001")
+    peak = WNSMPeakLoadSensor(coord, "AT001")
+
+    assert main.suggested_display_precision == 2
+    assert daily.suggested_display_precision == 3
+    assert base.device_class == SensorDeviceClass.POWER
+    assert base.native_unit_of_measurement == UnitOfPower.WATT
+    assert base.suggested_display_precision == 0
+    assert base.native_value == 100
+    assert peak.device_class == SensorDeviceClass.POWER
+    assert peak.native_unit_of_measurement == UnitOfPower.WATT
+    assert peak.suggested_display_precision == 0
+    assert peak.native_value == 576
+    assert peak.extra_state_attributes["peak_load_at"] == "2026-11-30T02:15:00Z"
+
+
+def test_smart_polling_schedule_windows_and_coordinator_update():
+    vienna = ZoneInfo("Europe/Vienna")
+
+    # 1. Yesterday complete at 10:15 -> sleep until tomorrow 09:30 (23h15m)
+    now_done = datetime(2026, 12, 2, 10, 15, tzinfo=vienna)
+    assert compute_smart_update_interval(now_done, 6, yesterday_complete=True) == timedelta(
+        hours=23, minutes=15
+    )
+
+    # 2. Missing yesterday during morning publish window (10:15) -> hourly catch-up
+    assert compute_smart_update_interval(now_done, 6, yesterday_complete=False) == timedelta(
+        hours=1
+    )
+
+    # 3. Missing yesterday at 04:00 -> wait until 08:30 same day (4h30m)
+    now_night = datetime(2026, 12, 2, 4, 0, tzinfo=vienna)
+    assert compute_smart_update_interval(now_night, 6, yesterday_complete=False) == timedelta(
+        hours=4, minutes=30
+    )
+
+    # 4. Missing yesterday at 20:00 -> min(scan_interval=12h, 08:30 next day=12h30m) = 12h
+    now_evening = datetime(2026, 12, 2, 20, 0, tzinfo=vienna)
+    assert compute_smart_update_interval(now_evening, 12, yesterday_complete=False) == timedelta(
+        hours=12
+    )
+    # With scan_interval=24h at 20:00, cap at 08:30 next day (12h30m)
+    assert compute_smart_update_interval(now_evening, 24, yesterday_complete=False) == timedelta(
+        hours=12, minutes=30
+    )
+
+    # 5. Coordinator smart_polling=False uses fixed scan_interval_hours
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-1"
+    entry.data = {"username": "u", "password": "p", CONF_ZAEHLPUNKTE: []}
+    entry.options = {CONF_SMART_POLLING: False, CONF_SCAN_INTERVAL_HOURS: 8}
+    with patch("wnsm.coordinator.Smartmeter"):
+        coord = WNSMDataUpdateCoordinator(hass, entry)
+    coord._update_polling_schedule({})
+    assert coord.update_interval == timedelta(hours=8)
+
+
+def test_data_stale_binary_sensor_detects_outages_and_ignores_inactive():
+    coord = MagicMock()
+    coord.last_update_success = True
+    now_utc = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+
+    fresh_ts = (now_utc - timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_ts = (now_utc - timedelta(hours=80)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    coord.data = {
+        "AT_FRESH": {
+            "attributes": {
+                "active": True,
+                "smartMeterReady": True,
+                "last_reading_at": fresh_ts,
+            }
+        },
+        "AT_STALE": {
+            "attributes": {
+                "active": True,
+                "smartMeterReady": True,
+                "last_reading_at": stale_ts,
+            }
+        },
+        "AT_MISSING": {
+            "attributes": {
+                "active": True,
+                "smartMeterReady": True,
+            }
+        },
+        "AT_INACTIVE": {
+            "attributes": {
+                "active": False,
+                "smartMeterReady": True,
+            }
+        },
+    }
+
+    with patch("wnsm.binary_sensor.dt_util.utcnow", return_value=now_utc):
+        s_fresh = wnsm_binary_sensor_platform.WNSMDataStaleBinarySensor(coord, "AT_FRESH")
+        s_stale = wnsm_binary_sensor_platform.WNSMDataStaleBinarySensor(coord, "AT_STALE")
+        s_missing = wnsm_binary_sensor_platform.WNSMDataStaleBinarySensor(coord, "AT_MISSING")
+        s_inactive = wnsm_binary_sensor_platform.WNSMDataStaleBinarySensor(coord, "AT_INACTIVE")
+
+        assert s_fresh.device_class == BinarySensorDeviceClass.PROBLEM
+        assert s_fresh.available is True
+        assert s_fresh.is_on is False
+        assert s_fresh.extra_state_attributes["hours_since_last_reading"] == 36.0
+        assert (
+            s_fresh.extra_state_attributes["stale_threshold_hours"]
+            == DEFAULT_STALE_THRESHOLD_HOURS
+        )
+
+        assert s_stale.is_on is True
+        assert s_stale.extra_state_attributes["hours_since_last_reading"] == 80.0
+        assert s_missing.is_on is True
+        assert s_inactive.is_on is False
+
+
+@pytest.mark.asyncio
+async def test_restore_sensor_provides_fallback_across_restarts_and_prefers_live():
+    coord = MagicMock()
+    coord.data = {"AT001": {"meter_reading": None, "attributes": {}}}
+    coord.last_update_success = True
+    coord.async_add_listener = MagicMock(return_value=lambda: None)
+
+    main = WNSMSensor(coordinator=coord, zaehlpunkt="AT001")
+    daily = WNSMDailyConsumptionSensor(coord, "AT001")
+    base = WNSMBaseLoadSensor(coord, "AT001")
+    peak = WNSMPeakLoadSensor(coord, "AT001")
+    last_read = WNSMLastReadingSensor(coord, "AT001")
+
+    persisted_attrs = {
+        "daily_consumption_date": "2026-11-30",
+        "daily_consumption_complete": True,
+        "quarter_hour_count": 96,
+        "peak_load_at": "2026-11-30T07:00:00Z",
+        "obis_code": "1-1:1.8.0",
+        "friendly_name": "Should Not Leak",
+        "unit_of_measurement": "kWh",
+    }
+    mock_state = MagicMock()
+    mock_state.attributes = persisted_attrs
+
+    specs = [
+        (main, SensorExtraStoredData(16314.77, "kWh"), 16314.77),
+        (daily, SensorExtraStoredData(4.333, "kWh"), 4.333),
+        (base, SensorExtraStoredData(120, "W"), 120),
+        (peak, SensorExtraStoredData(576, "W"), 576),
+        (
+            last_read,
+            SensorExtraStoredData("2026-11-30T23:00:00+00:00", None),
+            datetime(2026, 11, 30, 23, 0, tzinfo=timezone.utc),
+        ),
+    ]
+
+    for entity, stored_data, expected_value in specs:
+        entity.hass = MagicMock()
+        entity.async_get_last_sensor_data = AsyncMock(return_value=stored_data)
+        entity.async_get_last_state = AsyncMock(return_value=mock_state)
+        await entity.async_added_to_hass()
+        assert entity.native_value == expected_value
+        assert "friendly_name" not in entity.extra_state_attributes
+        assert "unit_of_measurement" not in entity.extra_state_attributes
+
+    assert daily.extra_state_attributes["daily_consumption_date"] == "2026-11-30"
+    assert peak.extra_state_attributes["peak_load_at"] == "2026-11-30T07:00:00Z"
+    assert last_read.extra_state_attributes["obis_code"] == "1-1:1.8.0"
+
+    # Live data overrides restored state as soon as coordinator gets fresh payload
+    coord.data = {
+        "AT001": {
+            "meter_reading": 16320.0,
+            "attributes": {
+                "daily_consumption": 5.1,
+                "daily_consumption_date": "2026-12-01",
+                "base_load_w": 135,
+                "peak_load_w": 640,
+                "peak_load_at": "2026-12-01T18:00:00Z",
+                "last_reading_at": "2026-12-01T23:00:00Z",
+            },
+        }
+    }
+    assert main.native_value == 16320.0
+    assert daily.native_value == 5.1
+    assert base.native_value == 135
+    assert peak.native_value == 640
+    assert peak.extra_state_attributes["peak_load_at"] == "2026-12-01T18:00:00Z"
+    assert last_read.native_value == datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_redacts_pii_and_summarizes_safe_metrics():
+    coord = MagicMock()
+    coord.last_update_success = True
+    coord.smart_polling = True
+    coord.scan_interval_hours = 6
+    coord.expose_quarter_hour_values = True
+    coord.update_interval = timedelta(hours=1)
+    coord.zaehlpunkte_config = [{"zaehlpunktnummer": "AT001000000000000000100001111111111"}]
+    coord.data = {
+        "AT001000000000000000100001111111111": {
+            "meter_reading": 16314.77,
+            "attributes": {
+                "customerId": "999888777",
+                "zaehlpunktnummer": "AT001000000000000000100001111111111",
+                "street": "Testgasse",
+                "zip": "1010",
+                "city": "Wien",
+                "base_load_w": 120,
+                "peak_load_w": 576,
+                "quarter_hour_values": [{"start": "2026-11-30T00:00:00Z", "value": 0.05}],
+            },
+        }
+    }
+
+    entry = MagicMock()
+    entry.entry_id = "entry-1"
+    entry.version = 1
+    entry.data = {
+        "username": "secret@example.com",
+        "password": "super-secret-password",
+        CONF_ZAEHLPUNKTE: [{"zaehlpunktnummer": "AT001000000000000000100001111111111", "city": "Wien"}],
+    }
+    entry.options = {CONF_SMART_POLLING: True}
+    entry.runtime_data = coord
+
+    diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
+    serialized = json.dumps(diag)
+
+    assert "secret@example.com" not in serialized
+    assert "super-secret-password" not in serialized
+    assert "AT001000000000000000100001111111111" not in serialized
+    assert "999888777" not in serialized
+    assert "Testgasse" not in serialized
+    assert "1010" not in serialized
+    assert "Wien" not in serialized
+    assert "quarter_hour_values" not in diag["meters"]["meter_1"]["attributes"]
+
+    assert diag["coordinator"]["smart_polling"] is True
+    assert diag["coordinator"]["update_interval_seconds"] == 3600.0
+    assert diag["meters"]["meter_1"]["suffix"] == "...1111"
+    assert diag["meters"]["meter_1"]["meter_reading"] == 16314.77
+    assert diag["meters"]["meter_1"]["attributes"]["base_load_w"] == 120
+
 
