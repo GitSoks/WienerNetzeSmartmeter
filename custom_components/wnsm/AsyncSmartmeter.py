@@ -50,11 +50,11 @@ class AsyncSmartmeter:
         zaehlpunkte = []
         if contracts is not None and isinstance(contracts, list) and len(contracts) > 0:
             for contract in contracts:
-                if "zaehlpunkte" in contract:
-                    geschaeftspartner = contract["geschaeftspartner"] if "geschaeftspartner" in contract else None
-                    zaehlpunkte += [
-                        {**z, "geschaeftspartner": geschaeftspartner} for z in contract["zaehlpunkte"] if z["zaehlpunktnummer"] == zaehlpunkt
-                    ]
+                for z in contract.get("zaehlpunkte") or []:
+                    if z.get("zaehlpunktnummer") == zaehlpunkt:
+                        zaehlpunkte.append(
+                            {**z, "geschaeftspartner": contract.get("geschaeftspartner")}
+                        )
         else:
             raise RuntimeError(f"Cannot access Zaehlpunkt {zaehlpunkt}")
         return zaehlpunkte
@@ -66,15 +66,13 @@ class AsyncSmartmeter:
         """
         contracts = await self.hass.async_add_executor_job(self.smartmeter.zaehlpunkte)
         zaehlpunkte = self.contracts2zaehlpunkte(contracts, zaehlpunkt)
-        zp = [z for z in zaehlpunkte if z["zaehlpunktnummer"] == zaehlpunkt]
+        zp = [z for z in zaehlpunkte if z.get("zaehlpunktnummer") == zaehlpunkt]
         if len(zp) == 0:
             raise RuntimeError(f"Zaehlpunkt {zaehlpunkt} not found")
 
-        return (
-            translate_dict(zp[0], ATTRS_ZAEHLPUNKTE_CALL)
-            if len(zp) > 0
-            else None
-        )
+        active_zp = [z for z in zp if z.get("isActive")]
+        selected = active_zp[0] if active_zp else zp[-1]
+        return translate_dict(selected, ATTRS_ZAEHLPUNKTE_CALL)
 
     async def get_consumption(self, customer_id: str, zaehlpunkt: str, start_date: datetime):
         """Return 24h of hourly consumption starting from a date"""
@@ -110,8 +108,10 @@ class AsyncSmartmeter:
         _LOGGER.debug(f"Raw historical data: {response}")
         return translate_dict(response, ATTRS_HISTORIC_DATA)
 
-    async def get_meter_reading_from_historic_data(self, zaehlpunkt: str, start_date: datetime, end_date: datetime) -> float:
-        """Return daily meter readings from the given start date until today"""
+    async def get_latest_meter_reading_from_historic_data(
+        self, zaehlpunkt: str, start_date: datetime, end_date: datetime
+    ) -> tuple[float | None, str | None]:
+        """Return latest (meter_reading_kwh, reading_timestamp) in [start_date, end_date]."""
         response = await self.hass.async_add_executor_job(
             self.smartmeter.historical_data,
             zaehlpunkt,
@@ -123,20 +123,36 @@ class AsyncSmartmeter:
             raise RuntimeError(f"Cannot access historic data: {response}")
         _LOGGER.debug(f"Raw historical data: {response}")
         meter_readings = translate_dict(response, ATTRS_HISTORIC_DATA)
-        if "values" in meter_readings and all("messwert" in messwert for messwert in meter_readings['values']) and len(meter_readings['values']) > 0:
-            return meter_readings['values'][0]['messwert'] / 1000
+        values = meter_readings.get("values") or []
+        valid_values = [
+            v for v in values
+            if isinstance(v, dict) and v.get("messwert") is not None
+        ]
+        if not valid_values:
+            return None, None
+        latest = max(valid_values, key=lambda v: v.get("zeitVon") or "")
+        unit = meter_readings.get("unitOfMeasurement")
+        value = latest["messwert"] if unit == "KWH" else latest["messwert"] / 1000
+        reading_ts = latest.get("zeitBis") or latest.get("zeitVon")
+        return value, reading_ts
+
+    async def get_meter_reading_from_historic_data(self, zaehlpunkt: str, start_date: datetime, end_date: datetime) -> float | None:
+        """Return latest meter reading in kWh from the given start date until end date."""
+        value, _ = await self.get_latest_meter_reading_from_historic_data(
+            zaehlpunkt, start_date, end_date
+        )
+        return value
 
     @staticmethod
     def is_active(zaehlpunkt_response: dict) -> bool:
         """
         returns active status of smartmeter, according to zaehlpunkt response
         """
-        return (
-                "active" not in zaehlpunkt_response or zaehlpunkt_response["active"]
-        ) or (
-                "smartMeterReady" not in zaehlpunkt_response
-                or zaehlpunkt_response["smartMeterReady"]
-        )
+        if not zaehlpunkt_response:
+            return False
+        active = zaehlpunkt_response.get("active", True) is not False
+        smart_meter_ready = zaehlpunkt_response.get("smartMeterReady", True) is not False
+        return active and smart_meter_ready
 
     async def get_bewegungsdaten(self, zaehlpunkt: str, start: datetime = None, end: datetime = None, granularity: ValueType = ValueType.QUARTER_HOUR):
         """Return three years of historic quarter-hourly data"""

@@ -37,9 +37,15 @@ def _unit_factor(unit: Optional[str]) -> float:
 def _bucket_by_hour(values: list, factor: float, start: datetime) -> dict:
     """Sum raw bewegungsdaten values into per-hour usage deltas."""
     dates = defaultdict(Decimal)
+    factor_dec = Decimal(str(factor))
     last_ts = start
     for value in values:
         ts = dt_util.parse_datetime(value['zeitpunktVon'])
+        if ts is None:
+            _LOGGER.warning("Unparseable timestamp in historic data: %s", value)
+            continue
+        if ts.tzinfo is None and last_ts.tzinfo is not None:
+            ts = ts.replace(tzinfo=timezone.utc)
         if ts < last_ts:
             # This should prevent any issues with ambiguous values though...
             _LOGGER.warning(f"Timestamp from API ({ts}) is less than previously collected timestamp ({last_ts}), ignoring value!")
@@ -48,10 +54,10 @@ def _bucket_by_hour(values: list, factor: float, start: datetime) -> dict:
         if value['wert'] is None:
             # Usually this means that the measurement is not yet in the WSTW database.
             continue
-        reading = Decimal(value['wert'] * factor)
+        reading = Decimal(str(value['wert'])) * factor_dec
         if ts.minute % 15 != 0 or ts.second != 0 or ts.microsecond != 0:
             _LOGGER.warning(f"Unexpected time detected in historic data: {value}")
-        dates[ts.replace(minute=0)] += reading
+        dates[ts.replace(minute=0, second=0, microsecond=0)] += reading
         if value['geschaetzt']:
             _LOGGER.debug(f"Not seen that before: Estimated Value found for {ts}: {reading}")
     return dict(dates)
@@ -73,12 +79,16 @@ class Importer:
         self.async_smartmeter = async_smartmeter
 
     def is_last_inserted_stat_valid(self, last_inserted_stat):
-        return len(last_inserted_stat) == 1 and len(last_inserted_stat[self.id]) == 1 and \
-            "sum" in last_inserted_stat[self.id][0] and "end" in last_inserted_stat[self.id][0]
+        return (
+            len(last_inserted_stat) == 1
+            and len(last_inserted_stat[self.id]) == 1
+            and last_inserted_stat[self.id][0].get("sum") is not None
+            and last_inserted_stat[self.id][0].get("end") is not None
+        )
 
     def prepare_start_off_point(self, last_inserted_stat):
         # Previous data found in the statistics table
-        _sum = Decimal(last_inserted_stat[self.id][0]["sum"])
+        _sum = Decimal(str(last_inserted_stat[self.id][0]["sum"]))
         # The next start is the previous end
         # XXX: since HA core 2022.12, we get a datetime and not a str...
         # XXX: since HA core 2023.03, we get a float and not a datetime...
@@ -95,6 +105,8 @@ class Importer:
                           last_inserted_stat,
                           type(last_inserted_stat[self.id][0]["end"]))
             return None
+        if start.tzinfo is None:
+            start = dt_util.as_utc(start)
         _LOGGER.debug("New starting datetime: %s", start)
 
         # Extra check to not strain the API too much:
@@ -109,7 +121,7 @@ class Importer:
             return None
         return start, _sum
 
-    async def async_import(self):
+    async def async_import(self, zaehlpunkt_response: Optional[dict] = None):
         # Query the statistics database for the last value
         # It is crucial to use get_instance here!
         last_inserted_stat = await get_instance(
@@ -125,8 +137,11 @@ class Importer:
         )
         _LOGGER.debug("Last inserted stat: %s" % last_inserted_stat)
         try:
-            await self.async_smartmeter.login()
-            zaehlpunkt = await (self.async_smartmeter.get_zaehlpunkt(self.zaehlpunkt))
+            if zaehlpunkt_response is None:
+                await self.async_smartmeter.login()
+                zaehlpunkt = await self.async_smartmeter.get_zaehlpunkt(self.zaehlpunkt)
+            else:
+                zaehlpunkt = zaehlpunkt_response
 
             if not self.async_smartmeter.is_active(zaehlpunkt):
                 _LOGGER.debug("Smartmeter %s is not active" % zaehlpunkt)
@@ -248,7 +263,7 @@ class Importer:
             return None
 
         dates = await self._collect_dates(start, end, recover_quarter_hour)
-        if not dates or sum(dates.values()) == 0:
+        if not dates:
             _LOGGER.debug(f"Batch of data starting at {start} does not contain any bewegungsdaten. Seems there is nothing to import, yet.")
             return None
 

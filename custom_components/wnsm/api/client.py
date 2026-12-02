@@ -1,7 +1,7 @@
 """Contains the Smartmeter API Client."""
 import json
 import logging
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
 from urllib import parse
 from typing import List, Dict, Any
 
@@ -115,7 +115,7 @@ class Smartmeter:
         
         login_url = const.AUTH_URL + "auth?" + parse.urlencode(self._local_login_args)
         try:
-            result = self.session.get(login_url)
+            result = self.session.get(login_url, timeout=60.0)
         except Exception as exception:
             raise SmartmeterConnectionError("Could not load login page") from exception
         if result.status_code != 200:
@@ -143,9 +143,13 @@ class Smartmeter:
                     "login": " "
                 },
                 allow_redirects=False,
+                timeout=60.0,
             )
             tree = html.fromstring(result.content)
-            action = tree.xpath("(//form/@action)")[0]
+            forms = tree.xpath("(//form/@action)")
+            if not forms:
+                raise SmartmeterConnectionError("No form found on credentials login page.")
+            action = forms[0]
 
             result = self.session.post(
                 action,
@@ -154,6 +158,7 @@ class Smartmeter:
                     "password": self.password,
                 },
                 allow_redirects=False,
+                timeout=60.0,
             )
         except Exception as exception:
             raise SmartmeterConnectionError(
@@ -188,7 +193,8 @@ class Smartmeter:
         try:
             result = self.session.post(
                 const.AUTH_URL + "token",
-                data=const.build_access_token_args(code=code , code_verifier=self._code_verifier)
+                data=const.build_access_token_args(code=code , code_verifier=self._code_verifier),
+                timeout=60.0,
             )
         except Exception as exception:
             raise SmartmeterConnectionError(
@@ -199,10 +205,15 @@ class Smartmeter:
             raise SmartmeterConnectionError(
                 f"Could not obtain access token: {result.content}"
             )
-        tokens = result.json()
-        if tokens["token_type"] != "Bearer":
+        try:
+            tokens = result.json()
+        except ValueError as exception:
+            raise SmartmeterConnectionError(
+                "Could not parse access token response as JSON"
+            ) from exception
+        if tokens.get("token_type") != "Bearer":
             raise SmartmeterLoginError(
-                f'Bearer token required, but got {tokens["token_type"]!r}'
+                f'Bearer token required, but got {tokens.get("token_type")!r}'
             )
         return tokens
 
@@ -244,7 +255,9 @@ class Smartmeter:
 
         headers = {"Authorization": f"Bearer {token}"}
         try:
-            result = self.session.get(const.API_CONFIG_URL, headers=headers).json()
+            response = self.session.get(const.API_CONFIG_URL, headers=headers, timeout=60.0)
+            response.raise_for_status()
+            result = response.json()
         except Exception as exception:
             raise SmartmeterConnectionError("Could not obtain API key") from exception
 
@@ -265,8 +278,51 @@ class Smartmeter:
         return (result[key] for key in find_keys)
 
     @staticmethod
+    def _to_utc(dt_value):
+        if isinstance(dt_value, datetime) and dt_value.tzinfo is not None:
+            return dt_value.astimezone(timezone.utc)
+        return dt_value
+
+    @staticmethod
     def _dt_string(datetime_string):
-        return datetime_string.strftime(const.API_DATE_FORMAT)[:-3] + "Z"
+        return Smartmeter._to_utc(datetime_string).strftime(const.API_DATE_FORMAT)[:-3] + "Z"
+
+    @staticmethod
+    def _parse_api_response(response, url: str, data):
+        try:
+            payload = response.json()
+        except ValueError as exception:
+            body_preview = (response.text or "")[:500]
+            logger.debug(
+                "\nAPI Request: %s\n%s\n\nNon-JSON API Response (HTTP %s): %s",
+                url,
+                "" if data is None else "body: " + json.dumps(data, indent=2),
+                response.status_code,
+                body_preview,
+            )
+            raise SmartmeterQueryError(
+                f"Invalid JSON response from API (HTTP {response.status_code})",
+                code=response.status_code,
+                error_response=body_preview,
+            ) from exception
+
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "\nAPI Request: %s\n%s\n\nAPI Response: %s",
+                url,
+                "" if data is None else "body: " + json.dumps(data, indent=2),
+                None if payload is None else json.dumps(payload, indent=2),
+            )
+
+        if response.status_code >= 400 and (
+            not isinstance(payload, dict) or "Exception" not in payload
+        ):
+            raise SmartmeterQueryError(
+                f"API returned HTTP {response.status_code}",
+                code=response.status_code,
+                error_response=json.dumps(payload)[:500],
+            )
+        return payload
 
     def _call_api(
         self,
@@ -284,52 +340,48 @@ class Smartmeter:
         if base_url is None:
             base_url = const.API_URL
         url = parse.urljoin(base_url, endpoint)
-
         if query:
             url += ("?" if "?" not in endpoint else "&") + parse.urlencode(query)
 
-        headers = {
-            "Authorization": f"Bearer {self._access_token}",
-        }
-
-        # For API calls to B2C or B2B, we need to add the Gateway-APIKey:
-        # TODO: This may be prone to errors if URLs are compared like this.
-        #       The Strings has to be exactly the same, but that may not be the case,
-        #       even though the URLs are the same.
+        headers = {"Authorization": f"Bearer {self._access_token}"}
         if base_url == const.API_URL:
             headers["X-Gateway-APIKey"] = self._api_gateway_token
         elif base_url == const.API_URL_B2B:
             headers["X-Gateway-APIKey"] = self._api_gateway_b2b_token
-
         if extra_headers:
             headers.update(extra_headers)
-
         if data:
             headers["Content-Type"] = "application/json"
 
-        response = self.session.request(
-            method, url, headers=headers, json=data, timeout=timeout
-        )
-
-        logger.debug("\nAPI Request: %s\n%s\n\nAPI Response: %s" % (
-            url, ("" if data is None else "body: "+json.dumps(data, indent=2)),
-            None if response is None or response.json() is None else json.dumps(response.json(), indent=2)))
+        try:
+            response = self.session.request(
+                method, url, headers=headers, json=data, timeout=timeout
+            )
+        except requests.exceptions.RequestException as exception:
+            raise SmartmeterConnectionError(f"API request failed: {exception}") from exception
 
         if return_response:
             return response
-
-        return response.json()
+        return self._parse_api_response(response, url, data)
 
     def get_zaehlpunkt(self, zaehlpunkt: str = None) -> tuple[str, str, str]:
         contracts = self.zaehlpunkte()
+        if not contracts or not isinstance(contracts, list):
+            raise SmartmeterQueryError("No contracts found in zaehlpunkte response.")
         if zaehlpunkt is None:
+            first_zps = contracts[0].get("zaehlpunkte") or []
+            if not first_zps:
+                raise SmartmeterQueryError("No zaehlpunkte found in first contract.")
             customer_id = contracts[0]["geschaeftspartner"]
-            zp = contracts[0]["zaehlpunkte"][0]["zaehlpunktnummer"]
-            anlagetype = contracts[0]["zaehlpunkte"][0]["anlage"]["typ"]
+            zp = first_zps[0]["zaehlpunktnummer"]
+            anlagetype = first_zps[0]["anlage"]["typ"]
         else:
             customer_id = zp = anlagetype = None
             for contract in contracts:
-                zp_details = [z for z in contract["zaehlpunkte"] if z["zaehlpunktnummer"] == zaehlpunkt]
+                zp_details = [
+                    z for z in (contract.get("zaehlpunkte") or [])
+                    if z.get("zaehlpunktnummer") == zaehlpunkt
+                ]
                 if len(zp_details) > 0:
                     anlagetype = zp_details[0]["anlage"]["typ"]
                     zp = zp_details[0]["zaehlpunktnummer"]
@@ -343,6 +395,8 @@ class Smartmeter:
                     # behaviour of taking the last match.
                     if zp_details[0].get("isActive"):
                         break
+            if anlagetype is None:
+                raise SmartmeterQueryError(f"Zaehlpunkt {zaehlpunkt} not found.")
         return customer_id, zp, const.AnlagenType.from_str(anlagetype)
 
     def zaehlpunkte(self):
@@ -618,9 +672,13 @@ class Smartmeter:
 
         if date_until is None:
             date_until = date.today()
+        else:
+            date_until = self._to_utc(date_until)
 
         if date_from is None:
             date_from = date_until - relativedelta(years=3)
+        else:
+            date_from = self._to_utc(date_from)
 
         query = {
             "geschaeftspartner": customer_id,

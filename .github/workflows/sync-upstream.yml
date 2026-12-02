@@ -1,0 +1,64 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    name: Sync with DarwinsBuddy/WienerNetzeSmartmeter
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream and open PR if ahead
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/DarwinsBuddy/WienerNetzeSmartmeter.git
+          git fetch upstream main
+
+          ahead=$(git rev-list --count HEAD..upstream/main)
+          if [ "$ahead" -eq 0 ]; then
+            echo "Fork main is already up to date with upstream/main."
+            exit 0
+          fi
+
+          commits=$(git log --oneline HEAD..upstream/main)
+          branch="sync/upstream-main"
+          git checkout -B "$branch"
+
+          if git merge --no-edit upstream/main; then
+            git push --force origin "$branch"
+            existing=$(gh pr list --state open --base main --head "$branch" --json number --jq '.[0].number // empty')
+            body=$(printf "Automatic weekly sync from \`DarwinsBuddy/WienerNetzeSmartmeter@main\` (%s new commit(s)).\n\n### Upstream commits\n\`\`\`\n%s\n\`\`\`\n\nAfter merging, create a new release tag (e.g. \`vX.Y.Z.1\`) to publish updated \`wnsm.zip\` for HACS/Marketplace." "$ahead" "$commits")
+            if [ -n "$existing" ]; then
+              gh pr edit "$existing" --body "$body"
+              echo "Updated existing sync PR #$existing"
+            else
+              gh pr create \
+                --base main \
+                --head "$branch" \
+                --title "chore: sync upstream DarwinsBuddy/WienerNetzeSmartmeter" \
+                --body "$body"
+            fi
+          else
+            conflicts=$(git diff --name-only --diff-filter=U)
+            git merge --abort
+            issue_body=$(printf "Automatic merge with \`DarwinsBuddy/WienerNetzeSmartmeter@main\` encountered conflicts.\n\n### Conflicting files\n\`\`\`\n%s\n\`\`\`\n\n### Upstream commits\n\`\`\`\n%s\n\`\`\`\n\nResolve locally with:\n\`\`\`bash\ngit fetch upstream && git merge upstream/main\n\`\`\`" "$conflicts" "$commits")
+            gh issue create \
+              --title "Upstream sync conflict with DarwinsBuddy/WienerNetzeSmartmeter" \
+              --body "$issue_body" || true
+            exit 1
+          fi

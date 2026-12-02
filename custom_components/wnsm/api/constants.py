@@ -45,11 +45,14 @@ class ValueType(enum.Enum):
 
     @staticmethod
     def from_str(label):
-        if label in ('METER_READ', 'meter_read'):
+        if label is None:
+            raise NotImplementedError
+        upper = str(label).upper()
+        if upper == 'METER_READ':
             return ValueType.METER_READ
-        elif label in ('DAY', 'day'):
+        elif upper == 'DAY':
             return ValueType.DAY
-        elif label in ('QUARTER_HOUR', 'quarter_hour'):
+        elif upper == 'QUARTER_HOUR':
             return ValueType.QUARTER_HOUR
         else:
             raise NotImplementedError
@@ -61,6 +64,8 @@ class AnlagenType(enum.Enum):
     
     @staticmethod
     def from_str(label):
+        if label is None:
+            raise NotImplementedError("AnlageType None not implemented")
         match label.upper():
             case 'TAGSTROM' | 'NACHTSTROM' | 'WAERMEPUMPE' | 'STROM' | 'WANDLER': 
                 return AnlagenType.CONSUMING
